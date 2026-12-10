@@ -10,6 +10,7 @@ pub const MIN_PROTO_VER: u16 = 1;
 pub const PREAUTH_MAX_FRAME: usize = 64 * 1024;
 pub const POSTAUTH_MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const DATA_HEADER_MAX_FRAME: usize = 4 * 1024;
+pub const MAX_UDP_PAYLOAD: usize = 65_507;
 
 pub const HEARTBEAT_INTERVAL_SECS: u16 = 15;
 pub const HEARTBEAT_TIMEOUT_SECS: u64 = 45;

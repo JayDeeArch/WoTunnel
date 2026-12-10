@@ -1,6 +1,7 @@
 pub mod control;
 pub mod forward;
 pub mod stats;
+pub mod udp;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -60,6 +61,7 @@ impl RunningServer {
             registry.clone(),
             stats.clone(),
             cfg.limits.max_conns_per_rule_default,
+            cfg.limits.max_udp_flows_per_rule,
         );
         forward_manager
             .start_static(&cfg.forwards, &shutdown)

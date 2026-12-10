@@ -3,10 +3,10 @@ use ipnet::IpNet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 use crate::common::canonicalize_addr;
 use crate::common::cidr::source_ip_allowed;
@@ -17,10 +17,12 @@ use crate::proto::codec::{PrefixedStream, data_header_framed, recv_msg_required,
 use crate::proto::{DATA_OPEN_TIMEOUT_SECS, OpenRequest, OpenResponse, ProxyProtocol};
 use crate::server::control::SessionRegistry;
 use crate::server::stats::{RuleStats, ServerStats};
+use crate::server::udp::{UdpAcceptCtx, run_udp_accept_loop};
 
 pub struct ActiveForward {
     pub config: StaticForwardConfig,
     pub local_tcp_addr: Option<SocketAddr>,
+    pub local_udp_addr: Option<SocketAddr>,
     cancel: CancellationToken,
 }
 
@@ -29,6 +31,7 @@ pub struct ForwardManager {
     registry: Arc<SessionRegistry>,
     stats: Arc<ServerStats>,
     default_max_conns: u32,
+    default_max_udp_flows: u32,
 }
 
 impl ForwardManager {
@@ -36,12 +39,14 @@ impl ForwardManager {
         registry: Arc<SessionRegistry>,
         stats: Arc<ServerStats>,
         default_max_conns: u32,
+        default_max_udp_flows: u32,
     ) -> Arc<Self> {
         Arc::new(Self {
             forwards: DashMap::new(),
             registry,
             stats,
             default_max_conns,
+            default_max_udp_flows,
         })
     }
 
@@ -66,6 +71,8 @@ impl ForwardManager {
     ) -> anyhow::Result<()> {
         let cancel = shutdown.child_token();
         let mut local_tcp_addr = None;
+        let mut local_udp_addr = None;
+        let rule_stats = self.stats.rule(&fwd.id);
 
         if fwd.proto.includes_tcp() {
             let bind_addr = SocketAddr::new(fwd.bind_addr, fwd.public_port);
@@ -75,7 +82,6 @@ impl ForwardManager {
 
             let max_conns = fwd.max_conns.unwrap_or(self.default_max_conns).max(1) as usize;
             let sem = Arc::new(Semaphore::new(max_conns));
-            let rule_stats = self.stats.rule(&fwd.id);
 
             info!(
                 rule_id = %fwd.id,
@@ -91,7 +97,7 @@ impl ForwardManager {
                 proxy_protocol: fwd.proxy_protocol,
                 allow_cidrs: fwd.allow_cidrs.clone(),
                 registry: self.registry.clone(),
-                stats: rule_stats,
+                stats: rule_stats.clone(),
                 sem,
                 cancel: cancel.clone(),
             };
@@ -99,11 +105,30 @@ impl ForwardManager {
         }
 
         if fwd.proto.includes_udp() {
-            // Phase 2 implements full UDP forwarding; log clearly if configured in Phase 1.
-            warn!(
+            let bind_addr = SocketAddr::new(fwd.bind_addr, fwd.public_port);
+            let udp_sock = Arc::new(UdpSocket::bind(bind_addr).await?);
+            let bound_addr = udp_sock.local_addr()?;
+            local_udp_addr = Some(bound_addr);
+
+            info!(
                 rule_id = %fwd.id,
-                "UDP listener skipped: UDP forwarding lands in Phase 2"
+                client_id = %fwd.client_id,
+                listen = %bound_addr,
+                target = %format!("{}:{}", fwd.target_host, fwd.target_port),
+                "bound public UDP listener"
             );
+
+            let ctx = UdpAcceptCtx {
+                rule_id: fwd.id.clone(),
+                client_id: fwd.client_id.clone(),
+                allow_cidrs: fwd.allow_cidrs.clone(),
+                udp_idle_secs: u64::from(fwd.udp_idle_secs.unwrap_or(60)),
+                max_udp_flows: self.default_max_udp_flows.max(1) as usize,
+                registry: self.registry.clone(),
+                stats: rule_stats,
+                cancel: cancel.clone(),
+            };
+            tokio::spawn(run_udp_accept_loop(udp_sock, ctx));
         }
 
         self.forwards.insert(
@@ -111,6 +136,7 @@ impl ForwardManager {
             ActiveForward {
                 config: fwd,
                 local_tcp_addr,
+                local_udp_addr,
                 cancel,
             },
         );
@@ -121,6 +147,12 @@ impl ForwardManager {
         self.forwards
             .get(rule_id)
             .and_then(|entry| entry.local_tcp_addr)
+    }
+
+    pub fn udp_addr(&self, rule_id: &str) -> Option<SocketAddr> {
+        self.forwards
+            .get(rule_id)
+            .and_then(|entry| entry.local_udp_addr)
     }
 
     pub fn stop_all(&self) {

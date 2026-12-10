@@ -13,6 +13,11 @@ pub struct RuleStats {
     pub total_conns_acl_denied: AtomicU64,
     pub total_conns_max_conns: AtomicU64,
     pub total_conns_open_err: AtomicU64,
+    pub active_udp_flows: AtomicU64,
+    pub total_udp_flows: AtomicU64,
+    pub udp_packets_dropped_channel_full: AtomicU64,
+    pub udp_packets_dropped_flow_cap: AtomicU64,
+    pub udp_packets_dropped_acl: AtomicU64,
 }
 
 impl RuleStats {

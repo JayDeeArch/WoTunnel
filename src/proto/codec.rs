@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-use crate::proto::{DATA_HEADER_MAX_FRAME, POSTAUTH_MAX_FRAME, PREAUTH_MAX_FRAME};
+use crate::proto::{DATA_HEADER_MAX_FRAME, MAX_UDP_PAYLOAD, POSTAUTH_MAX_FRAME, PREAUTH_MAX_FRAME};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
@@ -42,6 +42,17 @@ where
         .big_endian()
         .length_field_length(2)
         .max_frame_length(DATA_HEADER_MAX_FRAME)
+        .new_framed(stream)
+}
+
+pub fn udp_datagram_framed<S>(stream: S) -> Framed<S, LengthDelimitedCodec>
+where
+    S: AsyncRead + AsyncWrite,
+{
+    LengthDelimitedCodec::builder()
+        .big_endian()
+        .length_field_length(2)
+        .max_frame_length(MAX_UDP_PAYLOAD)
         .new_framed(stream)
 }
 

@@ -8,6 +8,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::client::acl::TargetAcl;
 use crate::client::tcp::handle_tcp_open;
+use crate::client::udp::handle_udp_open;
 use crate::common::backoff::Backoff;
 use crate::common::sockets::{configure_tcp_keepalive, configure_tcp_nodelay};
 use crate::common::unix_timestamp_ms;
@@ -428,15 +429,19 @@ async fn dispatch_data_stream(
             };
             handle_tcp_open(framed, rule, peer, local, proxy_protocol, acl, dial_timeout).await;
         }
-        OpenRequest::Udp { .. } => {
-            // UDP handling lands in Phase 2.
-            let _ = send_msg(
-                &mut framed,
-                &OpenResponse::Err {
-                    code: OpenErrCode::RuleNotFound,
-                },
-            )
-            .await;
+        OpenRequest::Udp { rule_id, peer: _ } => {
+            let rule_opt = rules.read().await.get(&rule_id).cloned();
+            let Some(rule) = rule_opt else {
+                let _ = send_msg(
+                    &mut framed,
+                    &OpenResponse::Err {
+                        code: OpenErrCode::RuleNotFound,
+                    },
+                )
+                .await;
+                return;
+            };
+            handle_udp_open(framed, rule, acl).await;
         }
     }
 }
