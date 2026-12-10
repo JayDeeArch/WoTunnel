@@ -1,7 +1,175 @@
+#![forbid(unsafe_code)]
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+#[cfg(feature = "server")]
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+use portlink::config::LogFormat;
+
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn main() {
-    println!("portlink");
+#[derive(Debug, Parser)]
+#[command(
+    name = "portlink",
+    version,
+    about = "Lightweight reverse TCP/UDP port forwarder"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the public server node
+    #[cfg(feature = "server")]
+    Server {
+        /// Path to server.toml
+        #[arg(short, long, env = "PORTLINK_SERVER_CONFIG")]
+        config: Option<PathBuf>,
+        /// Print the server TLS SPKI fingerprint and exit
+        #[arg(long)]
+        print_fingerprint: bool,
+    },
+    /// Run the client connector behind NAT/firewall
+    #[cfg(feature = "client")]
+    Client {
+        #[command(subcommand)]
+        sub: Option<ClientSubcommand>,
+        /// Path to client.toml
+        #[arg(short, long, env = "PORTLINK_CLIENT_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Print build version, protocol version, and enabled features
+    Version,
+}
+
+#[cfg(feature = "client")]
+#[derive(Debug, Subcommand)]
+enum ClientSubcommand {
+    /// Verify connectivity, TLS fingerprint, authentication, and optional target ACL
+    Check {
+        /// Path to client.toml
+        #[arg(short, long, env = "PORTLINK_CLIENT_CONFIG")]
+        config: Option<PathBuf>,
+        /// Optional target HOST:PORT to test ACL + TCP dial
+        #[arg(long)]
+        target: Option<String>,
+    },
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Command::Version => {
+            println!(
+                "portlink {} (proto v{}, features: server={}, client={}, quic={})",
+                env!("CARGO_PKG_VERSION"),
+                portlink::proto::PROTO_VER,
+                cfg!(feature = "server"),
+                cfg!(feature = "client"),
+                cfg!(feature = "quic"),
+            );
+            Ok(())
+        }
+        #[cfg(feature = "server")]
+        Command::Server {
+            config,
+            print_fingerprint,
+        } => {
+            let cfg = portlink::config::ServerConfig::load(config.as_deref())?;
+            if print_fingerprint {
+                let mat = portlink::transport::tls_yamux::load_or_generate_server_tls(
+                    &cfg.tls,
+                    &cfg.server.data_dir,
+                )?;
+                println!("{}", mat.spki_fingerprint);
+                return Ok(());
+            }
+            init_tracing(cfg.server.log_format);
+            let rt = build_runtime(cfg.server.worker_threads)?;
+            rt.block_on(async move {
+                let shutdown = CancellationToken::new();
+                spawn_signal_handler(shutdown.clone());
+                let server =
+                    portlink::server::RunningServer::start(cfg.clone(), shutdown.clone()).await?;
+                println!("Server SPKI fingerprint: {}", server.spki_fingerprint);
+                shutdown.cancelled().await;
+                server
+                    .shutdown_and_wait(Duration::from_secs(cfg.server.shutdown_grace_secs))
+                    .await;
+                Ok(())
+            })
+        }
+        #[cfg(feature = "client")]
+        Command::Client { sub, config } => match sub {
+            Some(ClientSubcommand::Check {
+                config: sub_cfg,
+                target,
+            }) => {
+                let path = sub_cfg.or(config);
+                let cfg = portlink::config::ClientConfig::load(path.as_deref())?;
+                init_tracing(cfg.client.log_format);
+                let rt = build_runtime(1)?;
+                rt.block_on(portlink::client::check::run_client_check(
+                    &cfg,
+                    target.as_deref(),
+                ))
+            }
+            None => {
+                let cfg = portlink::config::ClientConfig::load(config.as_deref())?;
+                init_tracing(cfg.client.log_format);
+                let rt = build_runtime(cfg.client.worker_threads)?;
+                rt.block_on(async move {
+                    let shutdown = CancellationToken::new();
+                    spawn_signal_handler(shutdown.clone());
+                    portlink::client::session::run_client(cfg, shutdown).await?;
+                    Ok(())
+                })
+            }
+        },
+    }
+}
+
+fn init_tracing(format: LogFormat) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    match format {
+        LogFormat::Pretty => builder.init(),
+        LogFormat::Json => builder.json().init(),
+    }
+}
+
+fn build_runtime(worker_threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if worker_threads > 0 {
+        builder.worker_threads(worker_threads);
+    }
+    builder.build()
+}
+
+fn spawn_signal_handler(shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        shutdown.cancel();
+    });
 }

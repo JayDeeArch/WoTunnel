@@ -7,11 +7,7 @@ const V2_SIG: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
 ];
 
-pub fn encode_proxy_header(
-    version: ProxyProtocol,
-    peer: SocketAddr,
-    local: SocketAddr,
-) -> Vec<u8> {
+pub fn encode_proxy_header(version: ProxyProtocol, peer: SocketAddr, local: SocketAddr) -> Vec<u8> {
     match version {
         ProxyProtocol::Off => Vec::new(),
         ProxyProtocol::V1 => encode_v1(peer, local),

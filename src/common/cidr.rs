@@ -39,8 +39,14 @@ mod tests {
     #[test]
     fn source_allowlist_canonicalizes_v4_mapped() {
         let cidrs: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
-        assert!(source_ip_allowed(&cidrs, "::ffff:10.1.2.3".parse().unwrap()));
-        assert!(!source_ip_allowed(&cidrs, "::ffff:192.168.1.1".parse().unwrap()));
+        assert!(source_ip_allowed(
+            &cidrs,
+            "::ffff:10.1.2.3".parse().unwrap()
+        ));
+        assert!(!source_ip_allowed(
+            &cidrs,
+            "::ffff:192.168.1.1".parse().unwrap()
+        ));
         assert!(source_ip_allowed(&[], "1.2.3.4".parse().unwrap()));
     }
 }

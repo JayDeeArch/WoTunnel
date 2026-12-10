@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = ["server", "client", "mimalloc"]
-server = ["dep:rcgen", "dep:subtle", "dep:dashmap"]
+server = ["dep:rcgen", "dep:subtle", "dep:dashmap", "dep:rustls-pemfile"]
 client = []
 mimalloc = ["dep:mimalloc"]
 quic = []
@@ -27,7 +27,7 @@ postcard = { version = "1", features = ["use-std"] }
 rand = "0.8"
 rcgen = { version = "0.13", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
-rustls-pemfile = "2"
+rustls-pemfile = { version = "2", optional = true }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

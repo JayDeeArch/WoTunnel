@@ -2,10 +2,13 @@ use futures_util::future::poll_fn;
 use rustls::DigitallySignedStruct;
 use rustls::SignatureScheme;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+#[cfg(feature = "server")]
+use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+#[cfg(feature = "server")]
 use std::path::Path;
 use std::sync::Arc;
 use std::task::Poll;
@@ -15,14 +18,23 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
-use crate::config::{TlsConfig, TlsMode, parse_spki_fingerprint};
+use crate::config::parse_spki_fingerprint;
+#[cfg(feature = "server")]
+use crate::config::{TlsConfig, TlsMode};
 use crate::transport::{BoxFuture, MuxSession, MuxStream, TransportError};
 
 // ============================================================================
 // Minimal DER parser for RFC 7469 SPKI SHA-256 fingerprint
 // ============================================================================
 
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+struct DerTlv<'a> {
+    tag: u8,
+    full: &'a [u8],
+    value: &'a [u8],
+    rest: &'a [u8],
+}
+
+fn read_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
     let &tag = input.first()?;
     let (len, hdr_len) = read_der_len(input.get(1..)?)?;
     let total_hdr = 1 + hdr_len;
@@ -30,10 +42,12 @@ fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
     if input.len() < end {
         return None;
     }
-    let full = &input[..end];
-    let value = &input[total_hdr..end];
-    let rest = &input[end..];
-    Some((tag, full, value, rest))
+    Some(DerTlv {
+        tag,
+        full: &input[..end],
+        value: &input[total_hdr..end],
+        rest: &input[end..],
+    })
 }
 
 fn read_der_len(input: &[u8]) -> Option<(usize, usize)> {
@@ -54,33 +68,32 @@ fn read_der_len(input: &[u8]) -> Option<(usize, usize)> {
 
 /// Extract the full DER-encoded `SubjectPublicKeyInfo` TLV from an X.509 certificate.
 pub fn extract_spki_der(cert_der: &[u8]) -> Option<&[u8]> {
-    let (cert_tag, _, cert_val, _) = read_der_tlv(cert_der)?;
-    if cert_tag != 0x30 {
+    let cert = read_der_tlv(cert_der)?;
+    if cert.tag != 0x30 {
         return None;
     }
-    let (tbs_tag, _, mut cursor, _) = read_der_tlv(cert_val)?;
-    if tbs_tag != 0x30 {
+    let tbs = read_der_tlv(cert.value)?;
+    if tbs.tag != 0x30 {
         return None;
     }
+    let mut cursor = tbs.value;
 
     // Optional explicit [0] version tag (0xA0)
     if cursor.first() == Some(&0xA0) {
-        let (_, _, _, rest) = read_der_tlv(cursor)?;
-        cursor = rest;
+        cursor = read_der_tlv(cursor)?.rest;
     }
 
     // Skip: serialNumber, signature, issuer, validity, subject (5 fields)
     for _ in 0..5 {
-        let (_, _, _, rest) = read_der_tlv(cursor)?;
-        cursor = rest;
+        cursor = read_der_tlv(cursor)?.rest;
     }
 
     // Next element is SubjectPublicKeyInfo SEQUENCE
-    let (spki_tag, spki_full, _, _) = read_der_tlv(cursor)?;
-    if spki_tag != 0x30 {
+    let spki = read_der_tlv(cursor)?;
+    if spki.tag != 0x30 {
         return None;
     }
-    Some(spki_full)
+    Some(spki.full)
 }
 
 pub fn spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
@@ -150,10 +163,15 @@ impl ServerCertVerifier for PinnedSpkiVerifier {
     }
 }
 
+#[allow(deprecated)]
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 pub fn build_client_tls_config(
     pinned_fingerprint: Option<&str>,
 ) -> Result<Arc<rustls::ClientConfig>, TransportError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crypto_provider();
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| TransportError::Tls(e.to_string()))?;
@@ -169,9 +187,8 @@ pub fn build_client_tls_config(
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth()
     } else {
-        let roots = rustls::RootCertStore::from_iter(
-            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-        );
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         builder.with_root_certificates(roots).with_no_client_auth()
     };
 
@@ -220,7 +237,7 @@ pub fn load_or_generate_server_tls(
         .ok_or_else(|| TransportError::Tls("failed to extract SPKI from certificate".into()))?;
     let spki_fingerprint = format_spki_fingerprint(&hash);
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crypto_provider();
     let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| TransportError::Tls(e.to_string()))?
@@ -260,11 +277,9 @@ fn generate_and_save_self_signed(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TransportError> {
-    let certified = rcgen::generate_simple_self_signed(vec![
-        "localhost".to_owned(),
-        "127.0.0.1".to_owned(),
-    ])
-    .map_err(|e| TransportError::Tls(format!("rcgen error: {e}")))?;
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .map_err(|e| TransportError::Tls(format!("rcgen error: {e}")))?;
 
     let cert_pem = certified.cert.pem();
     let key_pem = certified.key_pair.serialize_pem();
@@ -315,7 +330,12 @@ pub struct YamuxSession {
 }
 
 impl YamuxSession {
-    pub fn spawn<S>(io: S, mode: yamux::Mode, peer_addr: SocketAddr, max_streams: usize) -> Arc<Self>
+    pub fn spawn<S>(
+        io: S,
+        mode: yamux::Mode,
+        peer_addr: SocketAddr,
+        max_streams: usize,
+    ) -> Arc<Self>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
@@ -354,27 +374,29 @@ async fn run_yamux_driver<S>(
 {
     let mut pending_opens: VecDeque<oneshot::Sender<Result<MuxStream, TransportError>>> =
         VecDeque::new();
+    let mut closing = false;
     let mut closing_reply: Option<oneshot::Sender<Result<(), TransportError>>> = None;
 
     let _ = poll_fn(|cx| {
         // 1. Drain any pending control commands without blocking inbound frame processing.
-        while closing_reply.is_none() {
+        while !closing {
             match cmd_rx.poll_recv(cx) {
                 Poll::Ready(Some(DriverCmd::OpenStream(tx))) => pending_opens.push_back(tx),
                 Poll::Ready(Some(DriverCmd::Close(tx))) => {
+                    closing = true;
                     closing_reply = Some(tx);
                     break;
                 }
                 Poll::Ready(None) => {
-                    // All session handles dropped; close cleanly.
-                    return Poll::Ready(());
+                    closing = true;
+                    break;
                 }
                 Poll::Pending => break,
             }
         }
 
-        // 2. If closing, finish poll_close and terminate.
-        if closing_reply.is_some() {
+        // 2. If closing, finish poll_close so buffered frames flush cleanly.
+        if closing {
             while let Some(tx) = pending_opens.pop_front() {
                 let _ = tx.send(Err(TransportError::Closed));
             }
@@ -558,6 +580,7 @@ mod tests {
             assert_eq!(&buf, b"hello");
             stream.write_all(b"world").await.unwrap();
             stream.shutdown().await.unwrap();
+            let _ = session.accept_stream().await;
         });
 
         let client_tls = build_client_tls_config(Some(&mat.spki_fingerprint)).unwrap();

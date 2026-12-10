@@ -155,13 +155,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{ControlMsg, OpenErrCode, OpenRequest, OpenResponse, Proto, ProxyProtocol, Rule};
+    use crate::proto::{
+        ControlMsg, OpenErrCode, OpenRequest, OpenResponse, Proto, ProxyProtocol, Rule,
+    };
     use proptest::prelude::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn control_msg_roundtrip_and_postauth_resize() {
-        let (a, b) = tokio::io::duplex(4096);
+        let (a, b) = tokio::io::duplex(256 * 1024);
         let mut client = control_framed(a);
         let mut server = control_framed(b);
 
@@ -219,9 +221,14 @@ mod tests {
 
         // Server writes OpenResponse::Ok followed immediately by an SSH banner in the same flight.
         let mut framed_writer = data_header_framed(&mut server_end);
-        send_msg(&mut framed_writer, &OpenResponse::Ok).await.unwrap();
+        send_msg(&mut framed_writer, &OpenResponse::Ok)
+            .await
+            .unwrap();
         drop(framed_writer);
-        server_end.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await.unwrap();
+        server_end
+            .write_all(b"SSH-2.0-OpenSSH_9.6\r\n")
+            .await
+            .unwrap();
         server_end.shutdown().await.unwrap();
 
         let mut framed_reader = data_header_framed(client_end);
@@ -247,13 +254,19 @@ mod tests {
             proxy_protocol: ProxyProtocol::V1,
         };
         send_msg(&mut w, &req).await.unwrap();
-        assert_eq!(recv_msg_required::<_, OpenRequest>(&mut r).await.unwrap(), req);
+        assert_eq!(
+            recv_msg_required::<_, OpenRequest>(&mut r).await.unwrap(),
+            req
+        );
 
         let resp = OpenResponse::Err {
             code: OpenErrCode::DeniedByAcl,
         };
         send_msg(&mut r, &resp).await.unwrap();
-        assert_eq!(recv_msg_required::<_, OpenResponse>(&mut w).await.unwrap(), resp);
+        assert_eq!(
+            recv_msg_required::<_, OpenResponse>(&mut w).await.unwrap(),
+            resp
+        );
     }
 
     proptest! {

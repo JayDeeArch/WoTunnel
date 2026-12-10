@@ -85,7 +85,9 @@ pub enum TokenError {
 }
 
 pub fn parse_client_token(token: &str) -> Result<ParsedToken<'_>, TokenError> {
-    let rest = token.strip_prefix("plk_").ok_or(TokenError::MissingPrefix)?;
+    let rest = token
+        .strip_prefix("plk_")
+        .ok_or(TokenError::MissingPrefix)?;
     let (client_id, secret) = rest.split_once('_').ok_or(TokenError::InvalidStructure)?;
     if client_id.is_empty() || !client_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(TokenError::InvalidClientId);
@@ -211,7 +213,7 @@ pub enum ConfigError {
     #[error("failed to parse TOML config {path}: {source}")]
     ParseToml {
         path: PathBuf,
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("invalid port range '{0}'")]
     InvalidPortRange(String),
@@ -223,7 +225,7 @@ pub enum ConfigError {
 // Server config
 // ============================================================================
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ServerConfig {
     pub server: ServerCoreConfig,
@@ -233,20 +235,6 @@ pub struct ServerConfig {
     pub limits: LimitsConfig,
     pub clients: Vec<StaticClientConfig>,
     pub forwards: Vec<StaticForwardConfig>,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            server: ServerCoreConfig::default(),
-            tls: TlsConfig::default(),
-            web: WebConfig::default(),
-            ports: PortsConfig::default(),
-            limits: LimitsConfig::default(),
-            clients: Vec::new(),
-            forwards: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -378,6 +366,24 @@ pub struct StaticForwardConfig {
     pub enabled: bool,
 }
 
+impl StaticForwardConfig {
+    pub fn to_wire_rule(
+        &self,
+        default_max_conns: u32,
+        default_udp_idle_secs: u32,
+    ) -> crate::proto::Rule {
+        crate::proto::Rule {
+            id: self.id.clone(),
+            proto: self.proto,
+            target_host: self.target_host.clone(),
+            target_port: self.target_port,
+            proxy_protocol: self.proxy_protocol,
+            udp_idle_secs: self.udp_idle_secs.unwrap_or(default_udp_idle_secs),
+            max_conns: self.max_conns.unwrap_or(default_max_conns),
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -396,7 +402,7 @@ impl ServerConfig {
                 })?;
                 toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
                     path: p.to_path_buf(),
-                    source,
+                    source: Box::new(source),
                 })?
             }
             None => Self::default(),
@@ -611,7 +617,7 @@ impl ClientConfig {
                 })?;
                 toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
                     path: p.to_path_buf(),
-                    source,
+                    source: Box::new(source),
                 })?
             }
             None => Self::default(),
@@ -701,15 +707,25 @@ mod tests {
         assert!(parsed.secret.len() >= 32);
 
         assert!(parse_client_token("bad_01_secret1234567890").is_err());
-        assert!(parse_client_token("plk_has_underscore_secret12345678").is_err());
+        assert!(parse_client_token("plk__secret1234567890abcdef").is_err());
+        assert!(parse_client_token("plk_bad!id_secret1234567890abcdef").is_err());
         assert!(parse_client_token("plk_abc_short").is_err());
+        assert_eq!(
+            parse_client_token("plk_has_underscore_secret12345678")
+                .unwrap()
+                .client_id,
+            "has"
+        );
     }
 
     #[test]
     fn port_policy_enforces_reserved_and_deny_over_allow() {
-        let policy =
-            PortPolicy::from_specs(&["80".into(), "1024-65535".into()], &["8080".into()], [7000, 7001])
-                .unwrap();
+        let policy = PortPolicy::from_specs(
+            &["80".into(), "1024-65535".into()],
+            &["8080".into()],
+            [7000, 7001],
+        )
+        .unwrap();
         assert!(policy.is_allowed(80));
         assert!(policy.is_allowed(9000));
         assert!(!policy.is_allowed(22));
