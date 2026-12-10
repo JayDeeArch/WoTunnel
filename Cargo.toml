@@ -1,0 +1,55 @@
+[package]
+name = "portlink"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Lightweight, multithreaded reverse TCP/UDP port forwarder"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["server", "client", "mimalloc"]
+server = ["dep:rcgen", "dep:subtle", "dep:dashmap"]
+client = []
+mimalloc = ["dep:mimalloc"]
+quic = []
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dashmap = { version = "6", optional = true }
+futures-util = "0.3"
+hex = "0.4"
+ipnet = { version = "2", features = ["serde"] }
+mimalloc = { version = "0.1", optional = true }
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.8"
+rcgen = { version = "0.13", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+subtle = { version = "2", optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
+tokio-util = { version = "0.7", features = ["codec", "compat", "net", "rt"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+webpki-roots = "0.26"
+yamux = "0.13"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

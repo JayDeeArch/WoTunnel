@@ -1,0 +1,40 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime state & databases
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Certificates, keys, and secrets
+*.pem
+*.key
+*.crt
+*.p12
+.env
+.env.*
+server.local.toml
+client.local.toml
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & test artifacts
+*.log
+/coverage/
+/profraw/
+default.profraw

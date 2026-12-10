@@ -1,0 +1,765 @@
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use crate::proto::{Proto, ProxyProtocol};
+
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretString(***)")
+    }
+}
+
+impl fmt::Display for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("***")
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Pretty,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsMode {
+    #[default]
+    SelfSigned,
+    Files,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToken<'a> {
+    pub client_id: &'a str,
+    pub secret: &'a str,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TokenError {
+    #[error("token must start with 'plk_'")]
+    MissingPrefix,
+    #[error("token must have format 'plk_<client_id>_<secret>'")]
+    InvalidStructure,
+    #[error("client_id must be non-empty ASCII alphanumeric")]
+    InvalidClientId,
+    #[error("token secret is empty or contains invalid characters")]
+    InvalidSecret,
+}
+
+pub fn parse_client_token(token: &str) -> Result<ParsedToken<'_>, TokenError> {
+    let rest = token.strip_prefix("plk_").ok_or(TokenError::MissingPrefix)?;
+    let (client_id, secret) = rest.split_once('_').ok_or(TokenError::InvalidStructure)?;
+    if client_id.is_empty() || !client_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(TokenError::InvalidClientId);
+    }
+    if secret.len() < 16
+        || !secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(TokenError::InvalidSecret);
+    }
+    Ok(ParsedToken { client_id, secret })
+}
+
+pub fn hash_token(raw_token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_token.as_bytes());
+    hasher.finalize().into()
+}
+
+pub fn generate_client_token(client_id: &str) -> Result<String, TokenError> {
+    use base64::Engine;
+    use rand::RngCore;
+    if client_id.is_empty() || !client_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(TokenError::InvalidClientId);
+    }
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    Ok(format!("plk_{client_id}_{secret}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl PortRange {
+    pub fn parse(spec: &str) -> Result<Self, ConfigError> {
+        let s = spec.trim();
+        if let Some((a, b)) = s.split_once('-') {
+            let start: u16 = a
+                .trim()
+                .parse()
+                .map_err(|_| ConfigError::InvalidPortRange(spec.to_owned()))?;
+            let end: u16 = b
+                .trim()
+                .parse()
+                .map_err(|_| ConfigError::InvalidPortRange(spec.to_owned()))?;
+            if start == 0 || start > end {
+                return Err(ConfigError::InvalidPortRange(spec.to_owned()));
+            }
+            Ok(Self { start, end })
+        } else {
+            let port: u16 = s
+                .parse()
+                .map_err(|_| ConfigError::InvalidPortRange(spec.to_owned()))?;
+            if port == 0 {
+                return Err(ConfigError::InvalidPortRange(spec.to_owned()));
+            }
+            Ok(Self {
+                start: port,
+                end: port,
+            })
+        }
+    }
+
+    pub fn contains(self, port: u16) -> bool {
+        port >= self.start && port <= self.end
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PortPolicy {
+    allow: Vec<PortRange>,
+    deny: Vec<PortRange>,
+    reserved: HashSet<u16>,
+}
+
+impl PortPolicy {
+    pub fn from_specs(
+        allow_specs: &[String],
+        deny_specs: &[String],
+        reserved_ports: impl IntoIterator<Item = u16>,
+    ) -> Result<Self, ConfigError> {
+        let allow = allow_specs
+            .iter()
+            .map(|s| PortRange::parse(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let deny = deny_specs
+            .iter()
+            .map(|s| PortRange::parse(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            allow,
+            deny,
+            reserved: reserved_ports.into_iter().collect(),
+        })
+    }
+
+    pub fn is_allowed(&self, port: u16) -> bool {
+        if port == 0 || self.reserved.contains(&port) {
+            return false;
+        }
+        if self.deny.iter().any(|r| r.contains(port)) {
+            return false;
+        }
+        if self.allow.is_empty() {
+            return true;
+        }
+        self.allow.iter().any(|r| r.contains(port))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("failed to read config file {path}: {source}")]
+    ReadFile {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML config {path}: {source}")]
+    ParseToml {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    #[error("invalid port range '{0}'")]
+    InvalidPortRange(String),
+    #[error("invalid configuration: {0}")]
+    Validation(String),
+}
+
+// ============================================================================
+// Server config
+// ============================================================================
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub server: ServerCoreConfig,
+    pub tls: TlsConfig,
+    pub web: WebConfig,
+    pub ports: PortsConfig,
+    pub limits: LimitsConfig,
+    pub clients: Vec<StaticClientConfig>,
+    pub forwards: Vec<StaticForwardConfig>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerCoreConfig::default(),
+            tls: TlsConfig::default(),
+            web: WebConfig::default(),
+            ports: PortsConfig::default(),
+            limits: LimitsConfig::default(),
+            clients: Vec::new(),
+            forwards: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ServerCoreConfig {
+    pub control_bind: SocketAddr,
+    pub data_dir: PathBuf,
+    pub worker_threads: usize,
+    pub shutdown_grace_secs: u64,
+    pub log_format: LogFormat,
+}
+
+impl Default for ServerCoreConfig {
+    fn default() -> Self {
+        Self {
+            control_bind: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 7000)),
+            data_dir: PathBuf::from("data"),
+            worker_threads: 0,
+            shutdown_grace_secs: 5,
+            log_format: LogFormat::Pretty,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TlsConfig {
+    pub mode: TlsMode,
+    pub cert_path: Option<PathBuf>,
+    pub key_path: Option<PathBuf>,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            mode: TlsMode::SelfSigned,
+            cert_path: None,
+            key_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WebConfig {
+    pub bind: SocketAddr,
+    pub behind_tls_proxy: bool,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7001)),
+            behind_tls_proxy: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PortsConfig {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl Default for PortsConfig {
+    fn default() -> Self {
+        Self {
+            allow: vec!["1024-65535".into(), "80".into(), "443".into()],
+            deny: vec!["7000".into(), "7001".into()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    pub max_conns_per_rule_default: u32,
+    pub max_udp_flows_per_rule: u32,
+    pub max_mux_streams_per_client: usize,
+    pub max_preauth_conns: usize,
+    pub dial_timeout_secs: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_conns_per_rule_default: 2048,
+            max_udp_flows_per_rule: 4096,
+            max_mux_streams_per_client: 8192,
+            max_preauth_conns: 128,
+            dial_timeout_secs: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StaticClientConfig {
+    pub id: String,
+    pub name: String,
+    pub token: SecretString,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StaticForwardConfig {
+    pub id: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub name: String,
+    pub proto: Proto,
+    #[serde(default = "default_bind_ip")]
+    pub bind_addr: IpAddr,
+    pub public_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
+    #[serde(default)]
+    pub proxy_protocol: ProxyProtocol,
+    #[serde(default)]
+    pub allow_cidrs: Vec<IpNet>,
+    #[serde(default)]
+    pub max_conns: Option<u32>,
+    #[serde(default)]
+    pub udp_idle_secs: Option<u32>,
+    #[serde(default)]
+    pub unbind_when_offline: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_bind_ip() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+}
+
+impl ServerConfig {
+    pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut cfg = match path {
+            Some(p) => {
+                let raw = std::fs::read_to_string(p).map_err(|source| ConfigError::ReadFile {
+                    path: p.to_path_buf(),
+                    source,
+                })?;
+                toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
+                    path: p.to_path_buf(),
+                    source,
+                })?
+            }
+            None => Self::default(),
+        };
+        cfg.apply_env()?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn apply_env(&mut self) -> Result<(), ConfigError> {
+        if let Ok(v) = std::env::var("PORTLINK_CONTROL_BIND") {
+            self.server.control_bind = v
+                .parse()
+                .map_err(|e| ConfigError::Validation(format!("PORTLINK_CONTROL_BIND: {e}")))?;
+        }
+        if let Ok(v) = std::env::var("PORTLINK_DATA_DIR") {
+            self.server.data_dir = PathBuf::from(v);
+        }
+        if let Ok(v) = std::env::var("PORTLINK_WORKER_THREADS") {
+            self.server.worker_threads = v
+                .parse()
+                .map_err(|e| ConfigError::Validation(format!("PORTLINK_WORKER_THREADS: {e}")))?;
+        }
+        if let Ok(v) = std::env::var("PORTLINK_LOG_FORMAT") {
+            self.server.log_format = match v.to_ascii_lowercase().as_str() {
+                "pretty" => LogFormat::Pretty,
+                "json" => LogFormat::Json,
+                _ => {
+                    return Err(ConfigError::Validation(format!(
+                        "PORTLINK_LOG_FORMAT must be 'pretty' or 'json', got '{v}'"
+                    )));
+                }
+            };
+        }
+        Ok(())
+    }
+
+    pub fn port_policy(&self) -> Result<PortPolicy, ConfigError> {
+        PortPolicy::from_specs(
+            &self.ports.allow,
+            &self.ports.deny,
+            [self.server.control_bind.port(), self.web.bind.port()],
+        )
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.tls.mode == TlsMode::Files
+            && (self.tls.cert_path.is_none() || self.tls.key_path.is_none())
+        {
+            return Err(ConfigError::Validation(
+                "tls.cert_path and tls.key_path are required when tls.mode = 'files'".into(),
+            ));
+        }
+
+        let policy = self.port_policy()?;
+
+        let mut client_ids = HashSet::new();
+        for c in &self.clients {
+            if c.id.is_empty() || !c.id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(ConfigError::Validation(format!(
+                    "client id '{}' must be non-empty ASCII alphanumeric",
+                    c.id
+                )));
+            }
+            if !client_ids.insert(&c.id) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate static client id '{}'",
+                    c.id
+                )));
+            }
+            let parsed = parse_client_token(c.token.expose()).map_err(|e| {
+                ConfigError::Validation(format!("invalid token for client '{}': {e}", c.id))
+            })?;
+            if parsed.client_id != c.id {
+                return Err(ConfigError::Validation(format!(
+                    "token client_id '{}' does not match client.id '{}'",
+                    parsed.client_id, c.id
+                )));
+            }
+        }
+
+        let mut rule_ids = HashSet::new();
+        let mut active_bindings: Vec<(IpAddr, u16, Proto)> = Vec::new();
+        for f in &self.forwards {
+            if f.id.is_empty() {
+                return Err(ConfigError::Validation("forward id cannot be empty".into()));
+            }
+            if !rule_ids.insert(&f.id) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate forward id '{}'",
+                    f.id
+                )));
+            }
+            if !client_ids.contains(&f.client_id) {
+                return Err(ConfigError::Validation(format!(
+                    "forward '{}' references unknown client '{}'",
+                    f.id, f.client_id
+                )));
+            }
+            if !policy.is_allowed(f.public_port) {
+                return Err(ConfigError::Validation(format!(
+                    "forward '{}' port {} is denied by port policy",
+                    f.id, f.public_port
+                )));
+            }
+            if f.target_port == 0 || f.target_host.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "forward '{}' has invalid target {}:{}",
+                    f.id, f.target_host, f.target_port
+                )));
+            }
+            if f.enabled {
+                for &(ip, port, proto) in &active_bindings {
+                    if port == f.public_port
+                        && proto.overlaps(f.proto)
+                        && ips_conflict(ip, f.bind_addr)
+                    {
+                        return Err(ConfigError::Validation(format!(
+                            "forward '{}' ({}:{} {}) conflicts with an existing listener",
+                            f.id, f.bind_addr, f.public_port, f.proto
+                        )));
+                    }
+                }
+                active_bindings.push((f.bind_addr, f.public_port, f.proto));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn ips_conflict(a: IpAddr, b: IpAddr) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (IpAddr::V4(va), IpAddr::V4(vb)) => va.is_unspecified() || vb.is_unspecified(),
+        (IpAddr::V6(va), IpAddr::V6(vb)) => va.is_unspecified() || vb.is_unspecified(),
+        (IpAddr::V6(v6), IpAddr::V4(_)) | (IpAddr::V4(_), IpAddr::V6(v6)) => v6.is_unspecified(),
+    }
+}
+
+// ============================================================================
+// Client config
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ClientConfig {
+    pub client: ClientCoreConfig,
+    pub acl: AclConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ClientCoreConfig {
+    pub server: String,
+    pub token: SecretString,
+    pub server_fingerprint: Option<String>,
+    pub worker_threads: usize,
+    pub dial_timeout_secs: u64,
+    pub exit_on_revoke: bool,
+    pub log_format: LogFormat,
+}
+
+impl Default for ClientCoreConfig {
+    fn default() -> Self {
+        Self {
+            server: "127.0.0.1:7000".into(),
+            token: SecretString::default(),
+            server_fingerprint: None,
+            worker_threads: 2,
+            dial_timeout_secs: 8,
+            exit_on_revoke: false,
+            log_format: LogFormat::Pretty,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AclConfig {
+    pub allow_targets: Vec<IpNet>,
+    pub deny_targets: Vec<IpNet>,
+}
+
+impl Default for AclConfig {
+    fn default() -> Self {
+        Self {
+            allow_targets: vec![
+                "127.0.0.0/8".parse().unwrap(),
+                "::1/128".parse().unwrap(),
+                "10.0.0.0/8".parse().unwrap(),
+                "172.16.0.0/12".parse().unwrap(),
+                "192.168.0.0/16".parse().unwrap(),
+                "fc00::/7".parse().unwrap(),
+            ],
+            deny_targets: vec![
+                "169.254.0.0/16".parse().unwrap(),
+                "fe80::/10".parse().unwrap(),
+            ],
+        }
+    }
+}
+
+impl ClientConfig {
+    pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut cfg = match path {
+            Some(p) => {
+                let raw = std::fs::read_to_string(p).map_err(|source| ConfigError::ReadFile {
+                    path: p.to_path_buf(),
+                    source,
+                })?;
+                toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
+                    path: p.to_path_buf(),
+                    source,
+                })?
+            }
+            None => Self::default(),
+        };
+        cfg.apply_env()?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn apply_env(&mut self) -> Result<(), ConfigError> {
+        if let Ok(v) = std::env::var("PORTLINK_SERVER") {
+            self.client.server = v;
+        }
+        if let Ok(v) = std::env::var("PORTLINK_TOKEN") {
+            self.client.token = SecretString::new(v);
+        }
+        if let Ok(v) = std::env::var("PORTLINK_SERVER_FINGERPRINT") {
+            self.client.server_fingerprint = if v.trim().is_empty() { None } else { Some(v) };
+        }
+        if let Ok(v) = std::env::var("PORTLINK_WORKER_THREADS") {
+            self.client.worker_threads = v
+                .parse()
+                .map_err(|e| ConfigError::Validation(format!("PORTLINK_WORKER_THREADS: {e}")))?;
+        }
+        if let Ok(v) = std::env::var("PORTLINK_LOG_FORMAT") {
+            self.client.log_format = match v.to_ascii_lowercase().as_str() {
+                "pretty" => LogFormat::Pretty,
+                "json" => LogFormat::Json,
+                _ => {
+                    return Err(ConfigError::Validation(format!(
+                        "PORTLINK_LOG_FORMAT must be 'pretty' or 'json', got '{v}'"
+                    )));
+                }
+            };
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.client.server.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "client.server cannot be empty".into(),
+            ));
+        }
+        parse_client_token(self.client.token.expose())
+            .map_err(|e| ConfigError::Validation(format!("client.token: {e}")))?;
+        if let Some(fp) = &self.client.server_fingerprint {
+            parse_spki_fingerprint(fp).map_err(ConfigError::Validation)?;
+        }
+        if self.client.dial_timeout_secs == 0 {
+            return Err(ConfigError::Validation(
+                "client.dial_timeout_secs must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_spki_fingerprint(fp: &str) -> Result<[u8; 32], String> {
+    let hex_part = fp
+        .trim()
+        .strip_prefix("sha256:")
+        .ok_or_else(|| "fingerprint must start with 'sha256:'".to_owned())?;
+    let bytes = hex::decode(hex_part).map_err(|e| format!("invalid hex fingerprint: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| "sha256 fingerprint must be 32 bytes (64 hex chars)".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_string_redacts_debug_and_display() {
+        let s = SecretString::new("plk_abc_1234567890abcdef");
+        assert_eq!(format!("{s}"), "***");
+        assert_eq!(format!("{s:?}"), "SecretString(***)");
+        assert_eq!(s.expose(), "plk_abc_1234567890abcdef");
+    }
+
+    #[test]
+    fn token_generation_and_parsing() {
+        let tok = generate_client_token("01JXYZ99").unwrap();
+        let parsed = parse_client_token(&tok).unwrap();
+        assert_eq!(parsed.client_id, "01JXYZ99");
+        assert!(parsed.secret.len() >= 32);
+
+        assert!(parse_client_token("bad_01_secret1234567890").is_err());
+        assert!(parse_client_token("plk_has_underscore_secret12345678").is_err());
+        assert!(parse_client_token("plk_abc_short").is_err());
+    }
+
+    #[test]
+    fn port_policy_enforces_reserved_and_deny_over_allow() {
+        let policy =
+            PortPolicy::from_specs(&["80".into(), "1024-65535".into()], &["8080".into()], [7000, 7001])
+                .unwrap();
+        assert!(policy.is_allowed(80));
+        assert!(policy.is_allowed(9000));
+        assert!(!policy.is_allowed(22));
+        assert!(!policy.is_allowed(8080));
+        assert!(!policy.is_allowed(7000));
+        assert!(!policy.is_allowed(7001));
+    }
+
+    #[test]
+    fn forward_overlap_detects_both_and_wildcard_conflicts() {
+        let tok = generate_client_token("home1").unwrap();
+        let mut cfg = ServerConfig::default();
+        cfg.clients.push(StaticClientConfig {
+            id: "home1".into(),
+            name: "home".into(),
+            token: SecretString::new(tok),
+            enabled: true,
+        });
+        cfg.forwards.push(StaticForwardConfig {
+            id: "r1".into(),
+            client_id: "home1".into(),
+            name: "web".into(),
+            proto: Proto::Both,
+            bind_addr: "0.0.0.0".parse().unwrap(),
+            public_port: 8080,
+            target_host: "127.0.0.1".into(),
+            target_port: 80,
+            proxy_protocol: ProxyProtocol::Off,
+            allow_cidrs: vec![],
+            max_conns: None,
+            udp_idle_secs: None,
+            unbind_when_offline: false,
+            enabled: true,
+        });
+        cfg.forwards.push(StaticForwardConfig {
+            id: "r2".into(),
+            client_id: "home1".into(),
+            name: "tcp-dup".into(),
+            proto: Proto::Tcp,
+            bind_addr: "127.0.0.1".parse().unwrap(),
+            public_port: 8080,
+            target_host: "127.0.0.1".into(),
+            target_port: 81,
+            proxy_protocol: ProxyProtocol::Off,
+            allow_cidrs: vec![],
+            max_conns: None,
+            udp_idle_secs: None,
+            unbind_when_offline: false,
+            enabled: true,
+        });
+        assert!(cfg.validate().is_err());
+    }
+}
