@@ -26,9 +26,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the public server node
+    /// Run or manage the public server node
     #[cfg(feature = "server")]
     Server {
+        #[command(subcommand)]
+        sub: Option<ServerSubcommand>,
         /// Path to server.toml
         #[arg(short, long, env = "PORTLINK_SERVER_CONFIG")]
         config: Option<PathBuf>,
@@ -47,6 +49,23 @@ enum Command {
     },
     /// Print build version, protocol version, and enabled features
     Version,
+}
+
+#[cfg(feature = "server")]
+#[derive(Debug, Subcommand)]
+enum ServerSubcommand {
+    /// Reset an admin user's password in SQLite
+    ResetPassword {
+        /// Path to server.toml
+        #[arg(short, long, env = "PORTLINK_SERVER_CONFIG")]
+        config: Option<PathBuf>,
+        /// Admin username to reset
+        #[arg(long, default_value = "admin")]
+        username: String,
+        /// New password (if omitted, generates a random password)
+        #[arg(long, env = "PORTLINK_NEW_PASSWORD")]
+        password: Option<String>,
+    },
 }
 
 #[cfg(feature = "client")]
@@ -80,33 +99,60 @@ fn main() -> anyhow::Result<()> {
         }
         #[cfg(feature = "server")]
         Command::Server {
+            sub,
             config,
             print_fingerprint,
-        } => {
-            let cfg = portlink::config::ServerConfig::load(config.as_deref())?;
-            if print_fingerprint {
-                let mat = portlink::transport::tls_yamux::load_or_generate_server_tls(
-                    &cfg.tls,
-                    &cfg.server.data_dir,
-                )?;
-                println!("{}", mat.spki_fingerprint);
-                return Ok(());
+        } => match sub {
+            Some(ServerSubcommand::ResetPassword {
+                config: sub_cfg,
+                username,
+                password,
+            }) => {
+                let path = sub_cfg.or(config);
+                let cfg = portlink::config::ServerConfig::load(path.as_deref())?;
+                let rt = build_runtime(1)?;
+                rt.block_on(async move {
+                    let db_path = cfg.server.data_dir.join("portlink.db");
+                    let store = portlink::server::store::Store::open(&db_path)?;
+                    let pw = password
+                        .unwrap_or_else(portlink::server::web::auth::generate_random_password);
+                    let hash = portlink::server::web::auth::hash_password(pw.clone()).await?;
+                    store.create_admin_user(username.clone(), hash).await?;
+                    println!("Admin user '{username}' password reset to: {pw}");
+                    Ok(())
+                })
             }
-            init_tracing(cfg.server.log_format);
-            let rt = build_runtime(cfg.server.worker_threads)?;
-            rt.block_on(async move {
-                let shutdown = CancellationToken::new();
-                spawn_signal_handler(shutdown.clone());
-                let server =
-                    portlink::server::RunningServer::start(cfg.clone(), shutdown.clone()).await?;
-                println!("Server SPKI fingerprint: {}", server.spki_fingerprint);
-                shutdown.cancelled().await;
-                server
-                    .shutdown_and_wait(Duration::from_secs(cfg.server.shutdown_grace_secs))
-                    .await;
-                Ok(())
-            })
-        }
+            None => {
+                let cfg = portlink::config::ServerConfig::load(config.as_deref())?;
+                if print_fingerprint {
+                    let mat = portlink::transport::tls_yamux::load_or_generate_server_tls(
+                        &cfg.tls,
+                        &cfg.server.data_dir,
+                    )?;
+                    println!("{}", mat.spki_fingerprint);
+                    return Ok(());
+                }
+                init_tracing(cfg.server.log_format);
+                let rt = build_runtime(cfg.server.worker_threads)?;
+                rt.block_on(async move {
+                    let shutdown = CancellationToken::new();
+                    spawn_signal_handler(shutdown.clone());
+                    let server =
+                        portlink::server::RunningServer::start(cfg.clone(), shutdown.clone())
+                            .await?;
+                    println!("Web UI:                 http://{}", server.web_addr);
+                    println!("Server SPKI fingerprint: {}", server.spki_fingerprint);
+                    if let Some(pw) = &server.generated_admin_password {
+                        println!("Initial admin login:    username=admin  password={pw}");
+                    }
+                    shutdown.cancelled().await;
+                    server
+                        .shutdown_and_wait(Duration::from_secs(cfg.server.shutdown_grace_secs))
+                        .await;
+                    Ok(())
+                })
+            }
+        },
         #[cfg(feature = "client")]
         Command::Client { sub, config } => match sub {
             Some(ClientSubcommand::Check {

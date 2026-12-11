@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Audit Log — PortLink{% endblock %}
+{% block content %}
+<h1>Audit Log</h1>
+<div class="card">
+  <table>
+    <thead>
+      <tr><th>Timestamp (Unix)</th><th>Actor</th><th>Action</th><th>Target</th><th>Details</th></tr>
+    </thead>
+    <tbody>
+      {% for row in entries %}
+      <tr>
+        <td><code>{{ row.ts }}</code></td>
+        <td>{{ row.actor }}</td>
+        <td><code>{{ row.action }}</code></td>
+        <td><code>{{ row.target_id }}</code></td>
+        <td><code>{{ row.detail_json }}</code></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

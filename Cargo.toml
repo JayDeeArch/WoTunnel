@@ -8,13 +8,28 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = ["server", "client", "mimalloc"]
-server = ["dep:rcgen", "dep:subtle", "dep:dashmap", "dep:rustls-pemfile"]
+server = [
+    "dep:rcgen",
+    "dep:subtle",
+    "dep:dashmap",
+    "dep:rustls-pemfile",
+    "dep:rusqlite",
+    "dep:axum",
+    "dep:askama",
+    "dep:argon2",
+    "dep:serde_json",
+    "dep:tokio-stream",
+    "dep:ulid",
+]
 client = []
 mimalloc = ["dep:mimalloc"]
 quic = []
 
 [dependencies]
 anyhow = "1"
+argon2 = { version = "0.5", optional = true }
+askama = { version = "0.12", optional = true }
+axum = { version = "0.8", optional = true }
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
@@ -26,20 +41,24 @@ mimalloc = { version = "0.1", optional = true }
 postcard = { version = "1", features = ["use-std"] }
 rand = "0.8"
 rcgen = { version = "0.13", optional = true }
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 rustls-pemfile = { version = "2", optional = true }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
 sha2 = "0.10"
 socket2 = { version = "0.5", features = ["all"] }
 subtle = { version = "2", optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
+tokio-stream = { version = "0.1", features = ["sync"], optional = true }
 tokio-util = { version = "0.7", features = ["codec", "compat", "net", "rt"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+ulid = { version = "1", optional = true }
 webpki-roots = "0.26"
 yamux = "0.13"
 

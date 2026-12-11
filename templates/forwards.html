@@ -1,0 +1,129 @@
+{% extends "base.html" %}
+{% block title %}Forwards — PortLink{% endblock %}
+{% block content %}
+<h1>Forwards</h1>
+<div class="card">
+  <h2>Add Forward Rule</h2>
+  <form id="create-fwd-form" class="row">
+    <div class="field">
+      <label>Name</label>
+      <input id="f-name" placeholder="web">
+    </div>
+    <div class="field">
+      <label>Client</label>
+      <select id="f-client" required>
+        {% for c in clients %}
+        <option value="{{ c.id }}">{{ c.name }} ({{ c.id }})</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label>Protocol</label>
+      <select id="f-proto">
+        <option value="tcp">TCP</option>
+        <option value="udp">UDP</option>
+        <option value="both">Both</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>Bind IP</label>
+      <input id="f-bind" value="0.0.0.0" style="width:120px;">
+    </div>
+    <div class="field">
+      <label>Public Port</label>
+      <input id="f-pub" type="number" min="1" max="65535" required style="width:95px;">
+    </div>
+    <div class="field">
+      <label>Target Host</label>
+      <input id="f-thost" value="127.0.0.1" required style="width:140px;">
+    </div>
+    <div class="field">
+      <label>Target Port</label>
+      <input id="f-tport" type="number" min="1" max="65535" required style="width:95px;">
+    </div>
+    <div class="field">
+      <label>PROXY</label>
+      <select id="f-proxy">
+        <option value="off">Off</option>
+        <option value="v1">v1</option>
+        <option value="v2">v2</option>
+      </select>
+    </div>
+    <button type="submit">Add Rule</button>
+  </form>
+  <div id="fwd-msg" class="msg"></div>
+</div>
+
+<div class="card">
+  <h2>Active & Configured Forwards</h2>
+  <table>
+    <thead>
+      <tr><th>Name</th><th>Client</th><th>Public</th><th>Target</th><th>Status</th><th>Traffic</th><th>Actions</th></tr>
+    </thead>
+    <tbody>
+      {% for f in forwards %}
+      <tr>
+        <td>{{ f.name }}</td>
+        <td>{{ f.client_name }}</td>
+        <td><code>{{ f.proto }} {{ f.bind_addr }}:{{ f.public_port }}</code></td>
+        <td><code>{{ f.target_host }}:{{ f.target_port }}</code></td>
+        <td>
+          {% if f.status == "Active" %}
+            <span class="badge b-ok">{{ f.status }}</span>
+          {% else if f.status == "Disabled" %}
+            <span class="badge b-muted">{{ f.status }}</span>
+          {% else if f.status == "ClientOffline" %}
+            <span class="badge b-warn">{{ f.status }}</span>
+          {% else %}
+            <span class="badge b-err">{{ f.status }}</span>
+          {% endif %}
+        </td>
+        <td>{{ f.rx_bytes }} B / {{ f.tx_bytes }} B</td>
+        <td class="row">
+          <button class="secondary" onclick="toggleFwd('{{ f.id }}', {{ !f.enabled }})">{% if f.enabled %}Disable{% else %}Enable{% endif %}</button>
+          <button class="danger" onclick="deleteFwd('{{ f.id }}')">Delete</button>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById('create-fwd-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = document.getElementById('fwd-msg');
+  msg.textContent = '';
+  try {
+    await api('/api/v1/forwards', 'POST', {
+      name: document.getElementById('f-name').value,
+      client_id: document.getElementById('f-client').value,
+      proto: document.getElementById('f-proto').value,
+      bind_addr: document.getElementById('f-bind').value,
+      public_port: Number(document.getElementById('f-pub').value),
+      target_host: document.getElementById('f-thost').value,
+      target_port: Number(document.getElementById('f-tport').value),
+      proxy_protocol: document.getElementById('f-proxy').value,
+      allow_cidrs: [],
+      enabled: true,
+    });
+    location.reload();
+  } catch (err) {
+    msg.className = 'msg err';
+    msg.textContent = err.message;
+  }
+});
+async function toggleFwd(id, enabled) {
+  try {
+    await api('/api/v1/forwards/' + id + '/toggle', 'POST', { enabled });
+    location.reload();
+  } catch (err) { alert(err.message); }
+}
+async function deleteFwd(id) {
+  if (!confirm('Delete forward rule?')) return;
+  await api('/api/v1/forwards/' + id, 'DELETE');
+  location.reload();
+}
+</script>
+{% endblock %}

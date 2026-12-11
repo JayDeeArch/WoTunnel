@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Login — PortLink{% endblock %}
+{% block content %}
+<div class="card" style="max-width:420px;margin:3rem auto;">
+  <h1>Sign in to PortLink</h1>
+  <form id="login-form" class="field" style="gap:0.85rem;">
+    <div class="field">
+      <label>Username</label>
+      <input id="username" value="admin" required autocomplete="username">
+    </div>
+    <div class="field">
+      <label>Password</label>
+      <input id="password" type="password" required autocomplete="current-password">
+    </div>
+    <button type="submit">Sign in</button>
+    <div id="login-msg" class="msg"></div>
+  </form>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = document.getElementById('login-msg');
+  msg.textContent = '';
+  try {
+    await api('/api/v1/auth/login', 'POST', {
+      username: document.getElementById('username').value,
+      password: document.getElementById('password').value,
+    });
+    location.href = '/';
+  } catch (err) {
+    msg.className = 'msg err';
+    msg.textContent = err.message;
+  }
+});
+</script>
+{% endblock %}

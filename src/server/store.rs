@@ -1,0 +1,893 @@
+use ipnet::IpNet;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::common::unix_timestamp_secs;
+use crate::config::{StaticClientConfig, StaticForwardConfig, generate_client_token, hash_token};
+use crate::proto::{Proto, ProxyProtocol, Rule};
+
+#[derive(Debug, Clone)]
+pub struct ClientRow {
+    pub id: String,
+    pub name: String,
+    pub token_hash: [u8; 32],
+    pub enabled: bool,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+    pub last_ip: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForwardRow {
+    pub id: String,
+    pub client_id: String,
+    pub name: String,
+    pub proto: Proto,
+    pub bind_addr: IpAddr,
+    pub public_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
+    pub proxy_protocol: ProxyProtocol,
+    pub allow_cidrs: Vec<IpNet>,
+    pub max_conns: u32,
+    pub udp_idle_secs: u32,
+    pub unbind_when_offline: bool,
+    pub enabled: bool,
+    pub created_at: i64,
+}
+
+impl ForwardRow {
+    pub fn to_wire_rule(&self) -> Rule {
+        Rule {
+            id: self.id.clone(),
+            proto: self.proto,
+            target_host: self.target_host.clone(),
+            target_port: self.target_port,
+            proxy_protocol: self.proxy_protocol,
+            udp_idle_secs: self.udp_idle_secs,
+            max_conns: self.max_conns,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdminUserRow {
+    pub id: i64,
+    pub username: String,
+    pub password_hash: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AuditRow {
+    pub id: i64,
+    pub ts: i64,
+    pub actor: String,
+    pub action: String,
+    pub target_id: Option<String>,
+    pub detail_json: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("store worker closed")]
+    Closed,
+}
+
+type DbJob = Box<dyn FnOnce(&mut Connection) + Send>;
+
+#[derive(Clone)]
+pub struct Store {
+    tx: mpsc::UnboundedSender<DbJob>,
+}
+
+impl Store {
+    pub fn open(db_path: &Path) -> Result<Arc<Self>, StoreError> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut conn = Connection::open(db_path)?;
+        init_sqlite(&mut conn)?;
+        Ok(Self::spawn_worker(conn))
+    }
+
+    pub fn open_in_memory() -> Result<Arc<Self>, StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        init_sqlite(&mut conn)?;
+        Ok(Self::spawn_worker(conn))
+    }
+
+    fn spawn_worker(mut conn: Connection) -> Arc<Self> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<DbJob>();
+        std::thread::Builder::new()
+            .name("portlink-sqlite".into())
+            .spawn(move || {
+                while let Some(job) = rx.blocking_recv() {
+                    job(&mut conn);
+                }
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            })
+            .expect("spawn sqlite worker thread");
+        Arc::new(Self { tx })
+    }
+
+    async fn exec<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job: DbJob = Box::new(move |conn| {
+            let res = f(conn);
+            let _ = reply_tx.send(res);
+        });
+        self.tx.send(job).map_err(|_| StoreError::Closed)?;
+        reply_rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn seed_static_config(
+        &self,
+        clients: &[StaticClientConfig],
+        forwards: &[StaticForwardConfig],
+        default_max_conns: u32,
+    ) -> Result<(), StoreError> {
+        let clients = clients.to_vec();
+        let forwards = forwards.to_vec();
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let now = unix_timestamp_secs();
+            for c in &clients {
+                let token_hash = hash_token(c.token.expose());
+                tx.execute(
+                    "INSERT INTO clients (id, name, token_hash, enabled, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        token_hash = excluded.token_hash,
+                        enabled = excluded.enabled",
+                    params![
+                        c.id,
+                        c.name,
+                        token_hash.as_slice(),
+                        i32::from(c.enabled),
+                        now
+                    ],
+                )?;
+            }
+            for f in &forwards {
+                let cidrs = serde_json::to_string(&f.allow_cidrs).unwrap_or_else(|_| "[]".into());
+                let max_conns = f.max_conns.unwrap_or(default_max_conns);
+                let udp_idle = f.udp_idle_secs.unwrap_or(60);
+                tx.execute(
+                    "INSERT INTO forwards (
+                        id, client_id, name, proto, bind_addr, public_port,
+                        target_host, target_port, proxy_protocol, allow_cidrs,
+                        max_conns, udp_idle_secs, unbind_when_offline, enabled, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    ON CONFLICT(id) DO NOTHING",
+                    params![
+                        f.id,
+                        f.client_id,
+                        if f.name.is_empty() { &f.id } else { &f.name },
+                        proto_to_str(f.proto),
+                        f.bind_addr.to_string(),
+                        i64::from(f.public_port),
+                        f.target_host,
+                        i64::from(f.target_port),
+                        proxy_to_str(f.proxy_protocol),
+                        cidrs,
+                        i64::from(max_conns),
+                        i64::from(udp_idle),
+                        i32::from(f.unbind_when_offline),
+                        i32::from(f.enabled),
+                        now,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------------
+    // Clients
+    // ------------------------------------------------------------------------
+
+    pub async fn list_clients(&self) -> Result<Vec<ClientRow>, StoreError> {
+        self.exec(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, token_hash, enabled, created_at, last_seen_at, last_ip, version
+                 FROM clients ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_client_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_client(&self, id: &str) -> Result<Option<ClientRow>, StoreError> {
+        let id = id.to_owned();
+        self.exec(move |conn| {
+            conn.query_row(
+                "SELECT id, name, token_hash, enabled, created_at, last_seen_at, last_ip, version
+                 FROM clients WHERE id = ?1",
+                params![id],
+                map_client_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn create_client(
+        &self,
+        name: String,
+        actor: String,
+    ) -> Result<(ClientRow, String), StoreError> {
+        self.exec(move |conn| {
+            let name = name.trim().to_owned();
+            if name.is_empty() {
+                return Err(StoreError::Conflict("client name cannot be empty".into()));
+            }
+            // ULID string uses Crockford Base32 [0-9A-Z], strictly alphanumeric with no '_'.
+            let id = ulid::Ulid::new().to_string();
+            let raw_token =
+                generate_client_token(&id).map_err(|e| StoreError::Conflict(e.to_string()))?;
+            let token_hash = hash_token(&raw_token);
+            let now = unix_timestamp_secs();
+
+            let tx = conn.transaction()?;
+            let res = tx.execute(
+                "INSERT INTO clients (id, name, token_hash, enabled, created_at)
+                 VALUES (?1, ?2, ?3, 1, ?4)",
+                params![id, name, token_hash.as_slice(), now],
+            );
+            if let Err(rusqlite::Error::SqliteFailure(err, _)) = &res
+                && err.code == rusqlite::ErrorCode::ConstraintViolation
+            {
+                return Err(StoreError::Conflict(format!(
+                    "client name '{name}' already exists"
+                )));
+            }
+            res?;
+
+            append_audit_tx(
+                &tx,
+                &actor,
+                "client.create",
+                Some(&id),
+                &serde_json::json!({ "name": name }).to_string(),
+            )?;
+            tx.commit()?;
+
+            Ok((
+                ClientRow {
+                    id,
+                    name,
+                    token_hash,
+                    enabled: true,
+                    created_at: now,
+                    last_seen_at: None,
+                    last_ip: None,
+                    version: None,
+                },
+                raw_token,
+            ))
+        })
+        .await
+    }
+
+    pub async fn update_client(
+        &self,
+        id: String,
+        name: Option<String>,
+        enabled: Option<bool>,
+        actor: String,
+    ) -> Result<ClientRow, StoreError> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let mut row = tx
+                .query_row(
+                    "SELECT id, name, token_hash, enabled, created_at, last_seen_at, last_ip, version
+                     FROM clients WHERE id = ?1",
+                    params![id],
+                    map_client_row,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("client '{id}'")))?;
+
+            if let Some(new_name) = name {
+                let trimmed = new_name.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(StoreError::Conflict("client name cannot be empty".into()));
+                }
+                row.name = trimmed;
+            }
+            if let Some(en) = enabled {
+                row.enabled = en;
+            }
+
+            let res = tx.execute(
+                "UPDATE clients SET name = ?1, enabled = ?2 WHERE id = ?3",
+                params![row.name, i32::from(row.enabled), row.id],
+            );
+            if let Err(rusqlite::Error::SqliteFailure(err, _)) = &res
+                && err.code == rusqlite::ErrorCode::ConstraintViolation
+            {
+                return Err(StoreError::Conflict(format!(
+                    "client name '{}' already exists",
+                    row.name
+                )));
+            }
+            res?;
+
+            append_audit_tx(
+                &tx,
+                &actor,
+                "client.update",
+                Some(&row.id),
+                &serde_json::json!({ "name": row.name, "enabled": row.enabled }).to_string(),
+            )?;
+            tx.commit()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn rotate_client_token(
+        &self,
+        id: String,
+        actor: String,
+    ) -> Result<(ClientRow, String), StoreError> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let mut row = tx
+                .query_row(
+                    "SELECT id, name, token_hash, enabled, created_at, last_seen_at, last_ip, version
+                     FROM clients WHERE id = ?1",
+                    params![id],
+                    map_client_row,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(format!("client '{id}'")))?;
+
+            let raw_token = generate_client_token(&row.id)
+                .map_err(|e| StoreError::Conflict(e.to_string()))?;
+            let token_hash = hash_token(&raw_token);
+            row.token_hash = token_hash;
+
+            tx.execute(
+                "UPDATE clients SET token_hash = ?1 WHERE id = ?2",
+                params![token_hash.as_slice(), row.id],
+            )?;
+            append_audit_tx(&tx, &actor, "client.rotate_token", Some(&row.id), "{}")?;
+            tx.commit()?;
+            Ok((row, raw_token))
+        })
+        .await
+    }
+
+    pub async fn delete_client(&self, id: String, actor: String) -> Result<(), StoreError> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let changed = tx.execute("DELETE FROM clients WHERE id = ?1", params![id])?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("client '{id}'")));
+            }
+            append_audit_tx(&tx, &actor, "client.delete", Some(&id), "{}")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_client_presence(
+        &self,
+        id: String,
+        last_seen_at: i64,
+        last_ip: Option<String>,
+        version: Option<String>,
+    ) -> Result<(), StoreError> {
+        self.exec(move |conn| {
+            conn.execute(
+                "UPDATE clients
+                 SET last_seen_at = ?1,
+                     last_ip = COALESCE(?2, last_ip),
+                     version = COALESCE(?3, version)
+                 WHERE id = ?4",
+                params![last_seen_at, last_ip, version, id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------------
+    // Forwards
+    // ------------------------------------------------------------------------
+
+    pub async fn list_forwards(&self) -> Result<Vec<ForwardRow>, StoreError> {
+        self.exec(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, client_id, name, proto, bind_addr, public_port,
+                        target_host, target_port, proxy_protocol, allow_cidrs,
+                        max_conns, udp_idle_secs, unbind_when_offline, enabled, created_at
+                 FROM forwards ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_forward_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_forward(&self, id: &str) -> Result<Option<ForwardRow>, StoreError> {
+        let id = id.to_owned();
+        self.exec(move |conn| {
+            conn.query_row(
+                "SELECT id, client_id, name, proto, bind_addr, public_port,
+                        target_host, target_port, proxy_protocol, allow_cidrs,
+                        max_conns, udp_idle_secs, unbind_when_offline, enabled, created_at
+                 FROM forwards WHERE id = ?1",
+                params![id],
+                map_forward_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn insert_forward(
+        &self,
+        row: ForwardRow,
+        actor: String,
+    ) -> Result<ForwardRow, StoreError> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let cidrs = serde_json::to_string(&row.allow_cidrs).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "INSERT INTO forwards (
+                    id, client_id, name, proto, bind_addr, public_port,
+                    target_host, target_port, proxy_protocol, allow_cidrs,
+                    max_conns, udp_idle_secs, unbind_when_offline, enabled, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    row.id,
+                    row.client_id,
+                    row.name,
+                    proto_to_str(row.proto),
+                    row.bind_addr.to_string(),
+                    i64::from(row.public_port),
+                    row.target_host,
+                    i64::from(row.target_port),
+                    proxy_to_str(row.proxy_protocol),
+                    cidrs,
+                    i64::from(row.max_conns),
+                    i64::from(row.udp_idle_secs),
+                    i32::from(row.unbind_when_offline),
+                    i32::from(row.enabled),
+                    row.created_at,
+                ],
+            )?;
+            append_audit_tx(
+                &tx,
+                &actor,
+                "forward.create",
+                Some(&row.id),
+                &serde_json::json!({
+                    "name": row.name,
+                    "client_id": row.client_id,
+                    "proto": proto_to_str(row.proto),
+                    "bind_addr": row.bind_addr.to_string(),
+                    "public_port": row.public_port,
+                    "target": format!("{}:{}", row.target_host, row.target_port),
+                })
+                .to_string(),
+            )?;
+            tx.commit()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn update_forward(
+        &self,
+        row: ForwardRow,
+        actor: String,
+    ) -> Result<ForwardRow, StoreError> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let cidrs = serde_json::to_string(&row.allow_cidrs).unwrap_or_else(|_| "[]".into());
+            let changed = tx.execute(
+                "UPDATE forwards SET
+                    client_id = ?1, name = ?2, proto = ?3, bind_addr = ?4, public_port = ?5,
+                    target_host = ?6, target_port = ?7, proxy_protocol = ?8, allow_cidrs = ?9,
+                    max_conns = ?10, udp_idle_secs = ?11, unbind_when_offline = ?12, enabled = ?13
+                 WHERE id = ?14",
+                params![
+                    row.client_id,
+                    row.name,
+                    proto_to_str(row.proto),
+                    row.bind_addr.to_string(),
+                    i64::from(row.public_port),
+                    row.target_host,
+                    i64::from(row.target_port),
+                    proxy_to_str(row.proxy_protocol),
+                    cidrs,
+                    i64::from(row.max_conns),
+                    i64::from(row.udp_idle_secs),
+                    i32::from(row.unbind_when_offline),
+                    i32::from(row.enabled),
+                    row.id,
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("forward '{}'", row.id)));
+            }
+            append_audit_tx(
+                &tx,
+                &actor,
+                "forward.update",
+                Some(&row.id),
+                &serde_json::json!({
+                    "name": row.name,
+                    "proto": proto_to_str(row.proto),
+                    "public_port": row.public_port,
+                    "target": format!("{}:{}", row.target_host, row.target_port),
+                    "enabled": row.enabled,
+                })
+                .to_string(),
+            )?;
+            tx.commit()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn delete_forward(&self, id: String, actor: String) -> Result<(), StoreError> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let changed = tx.execute("DELETE FROM forwards WHERE id = ?1", params![id])?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("forward '{id}'")));
+            }
+            append_audit_tx(&tx, &actor, "forward.delete", Some(&id), "{}")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------------
+    // Admin & audit & settings
+    // ------------------------------------------------------------------------
+
+    pub async fn admin_exists(&self) -> Result<bool, StoreError> {
+        self.exec(|conn| {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM admin_users", [], |r| r.get(0))?;
+            Ok(count > 0)
+        })
+        .await
+    }
+
+    pub async fn create_admin_user(
+        &self,
+        username: String,
+        password_hash: String,
+    ) -> Result<(), StoreError> {
+        self.exec(move |conn| {
+            let now = unix_timestamp_secs();
+            conn.execute(
+                "INSERT INTO admin_users (username, password_hash, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash",
+                params![username, password_hash, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_admin_user(&self, username: &str) -> Result<Option<AdminUserRow>, StoreError> {
+        let username = username.to_owned();
+        self.exec(move |conn| {
+            conn.query_row(
+                "SELECT id, username, password_hash, created_at FROM admin_users WHERE username = ?1",
+                params![username],
+                |r| {
+                    Ok(AdminUserRow {
+                        id: r.get(0)?,
+                        username: r.get(1)?,
+                        password_hash: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn update_admin_password(
+        &self,
+        username: String,
+        password_hash: String,
+        actor: String,
+    ) -> Result<(), StoreError> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
+                "UPDATE admin_users SET password_hash = ?1 WHERE username = ?2",
+                params![password_hash, username],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("admin user '{username}'")));
+            }
+            append_audit_tx(&tx, &actor, "admin.password_change", Some(&username), "{}")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_audit(&self, limit: usize) -> Result<Vec<AuditRow>, StoreError> {
+        let limit = limit.clamp(1, 500) as i64;
+        self.exec(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, ts, actor, action, target_id, detail_json
+                 FROM audit_log ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![limit], |r| {
+                    Ok(AuditRow {
+                        id: r.get(0)?,
+                        ts: r.get(1)?,
+                        actor: r.get(2)?,
+                        action: r.get(3)?,
+                        target_id: r.get(4)?,
+                        detail_json: r.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let key = key.to_owned();
+        self.exec(move |conn| {
+            conn.query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn set_setting(
+        &self,
+        key: String,
+        value_json: String,
+        actor: String,
+    ) -> Result<(), StoreError> {
+        self.exec(move |conn| {
+            let now = unix_timestamp_secs();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO settings (key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                params![key, value_json, now],
+            )?;
+            append_audit_tx(
+                &tx,
+                &actor,
+                "settings.update",
+                Some(&key),
+                &value_json,
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        self.exec(|conn| {
+            conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+fn init_sqlite(conn: &mut Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    conn.execute_batch(include_str!("../../migrations/0001_init.sql"))?;
+    let applied: Option<i64> = conn
+        .query_row(
+            "SELECT version FROM schema_migrations WHERE version = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if applied.is_none() {
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            params![unix_timestamp_secs()],
+        )?;
+    }
+    Ok(())
+}
+
+fn append_audit_tx(
+    tx: &rusqlite::Transaction<'_>,
+    actor: &str,
+    action: &str,
+    target_id: Option<&str>,
+    detail_json: &str,
+) -> Result<(), rusqlite::Error> {
+    tx.execute(
+        "INSERT INTO audit_log (ts, actor, action, target_id, detail_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![unix_timestamp_secs(), actor, action, target_id, detail_json],
+    )?;
+    Ok(())
+}
+
+fn map_client_row(r: &rusqlite::Row<'_>) -> Result<ClientRow, rusqlite::Error> {
+    let hash_vec: Vec<u8> = r.get(2)?;
+    let token_hash: [u8; 32] = hash_vec.try_into().map_err(|_| {
+        rusqlite::Error::InvalidColumnType(2, "token_hash".into(), rusqlite::types::Type::Blob)
+    })?;
+    let enabled_i: i32 = r.get(3)?;
+    Ok(ClientRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        token_hash,
+        enabled: enabled_i != 0,
+        created_at: r.get(4)?,
+        last_seen_at: r.get(5)?,
+        last_ip: r.get(6)?,
+        version: r.get(7)?,
+    })
+}
+
+fn map_forward_row(r: &rusqlite::Row<'_>) -> Result<ForwardRow, rusqlite::Error> {
+    let proto_s: String = r.get(3)?;
+    let bind_s: String = r.get(4)?;
+    let public_port_i: i64 = r.get(5)?;
+    let target_port_i: i64 = r.get(7)?;
+    let proxy_s: String = r.get(8)?;
+    let cidrs_s: String = r.get(9)?;
+    let max_conns_i: i64 = r.get(10)?;
+    let udp_idle_i: i64 = r.get(11)?;
+    let unbind_i: i32 = r.get(12)?;
+    let enabled_i: i32 = r.get(13)?;
+
+    let proto = match proto_s.as_str() {
+        "tcp" => Proto::Tcp,
+        "udp" => Proto::Udp,
+        "both" => Proto::Both,
+        _ => Proto::Tcp,
+    };
+    let bind_addr: IpAddr = bind_s
+        .parse()
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let proxy_protocol = match proxy_s.as_str() {
+        "v1" => ProxyProtocol::V1,
+        "v2" => ProxyProtocol::V2,
+        _ => ProxyProtocol::Off,
+    };
+    let allow_cidrs: Vec<IpNet> = serde_json::from_str(&cidrs_s).unwrap_or_default();
+
+    Ok(ForwardRow {
+        id: r.get(0)?,
+        client_id: r.get(1)?,
+        name: r.get(2)?,
+        proto,
+        bind_addr,
+        public_port: public_port_i as u16,
+        target_host: r.get(6)?,
+        target_port: target_port_i as u16,
+        proxy_protocol,
+        allow_cidrs,
+        max_conns: max_conns_i as u32,
+        udp_idle_secs: udp_idle_i as u32,
+        unbind_when_offline: unbind_i != 0,
+        enabled: enabled_i != 0,
+        created_at: r.get(14)?,
+    })
+}
+
+fn proto_to_str(p: Proto) -> &'static str {
+    match p {
+        Proto::Tcp => "tcp",
+        Proto::Udp => "udp",
+        Proto::Both => "both",
+    }
+}
+
+fn proxy_to_str(p: ProxyProtocol) -> &'static str {
+    match p {
+        ProxyProtocol::Off => "off",
+        ProxyProtocol::V1 => "v1",
+        ProxyProtocol::V2 => "v2",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_client_token;
+
+    #[tokio::test]
+    async fn sqlite_store_client_forward_and_audit_lifecycle() {
+        let store = Store::open_in_memory().unwrap();
+        let (c, raw_tok) = store
+            .create_client("home-box".into(), "admin".into())
+            .await
+            .unwrap();
+        assert_eq!(parse_client_token(&raw_tok).unwrap().client_id, c.id);
+
+        let fwd = ForwardRow {
+            id: ulid::Ulid::new().to_string(),
+            client_id: c.id.clone(),
+            name: "http".into(),
+            proto: Proto::Tcp,
+            bind_addr: "0.0.0.0".parse().unwrap(),
+            public_port: 8080,
+            target_host: "127.0.0.1".into(),
+            target_port: 80,
+            proxy_protocol: ProxyProtocol::Off,
+            allow_cidrs: vec![],
+            max_conns: 1024,
+            udp_idle_secs: 60,
+            unbind_when_offline: false,
+            enabled: true,
+            created_at: unix_timestamp_secs(),
+        };
+        store
+            .insert_forward(fwd.clone(), "admin".into())
+            .await
+            .unwrap();
+        assert_eq!(store.list_forwards().await.unwrap().len(), 1);
+
+        let audit = store.list_audit(10).await.unwrap();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].action, "forward.create");
+        assert_eq!(audit[1].action, "client.create");
+
+        store.delete_client(c.id, "admin".into()).await.unwrap();
+        assert!(store.list_forwards().await.unwrap().is_empty());
+    }
+}

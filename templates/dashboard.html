@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — PortLink{% endblock %}
+{% block content %}
+<h1>Dashboard</h1>
+<div class="grid">
+  <div class="card">
+    <div class="stat-label">Clients Online</div>
+    <div class="stat-val" id="stat-clients">{{ clients_online }} / {{ clients_total }}</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Active TCP Conns</div>
+    <div class="stat-val" id="stat-tcp">{{ active_tcp_conns }}</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Active UDP Flows</div>
+    <div class="stat-val" id="stat-udp">{{ active_udp_flows }}</div>
+  </div>
+  <div class="card">
+    <div class="stat-label">Total Traffic (RX / TX)</div>
+    <div class="stat-val" id="stat-bytes" style="font-size:1.25rem;">{{ total_rx_bytes }} B / {{ total_tx_bytes }} B</div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Server Identity</h2>
+  <p>Control address: <code>{{ control_addr }}</code></p>
+  <p>TLS SPKI Fingerprint: <code>{{ spki_fingerprint }}</code></p>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+function fmtBytes(b) {
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KiB';
+  if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MiB';
+  return (b / 1073741824).toFixed(2) + ' GiB';
+}
+const es = new EventSource('/api/v1/events');
+es.addEventListener('stats', (e) => {
+  const d = JSON.parse(e.data);
+  document.getElementById('stat-clients').textContent = d.clients_online + ' / ' + d.clients_total;
+  document.getElementById('stat-tcp').textContent = d.active_tcp_conns;
+  document.getElementById('stat-udp').textContent = d.active_udp_flows;
+  document.getElementById('stat-bytes').textContent = fmtBytes(d.total_rx_bytes) + ' / ' + fmtBytes(d.total_tx_bytes);
+});
+</script>
+{% endblock %}

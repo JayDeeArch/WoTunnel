@@ -30,6 +30,7 @@ async fn start_test_server(
 
     let mut cfg = ServerConfig::default();
     cfg.server.control_bind = "127.0.0.1:0".parse().unwrap();
+    cfg.web.bind = "127.0.0.1:0".parse().unwrap();
     cfg.server.data_dir = tmp.path().to_path_buf();
     cfg.limits.max_udp_flows_per_rule = max_udp_flows_per_rule;
     cfg.clients.push(StaticClientConfig {

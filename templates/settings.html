@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Settings — PortLink{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+<div class="card" style="max-width:480px;">
+  <h2>Change Admin Password</h2>
+  <form id="pw-form" class="field" style="gap:0.75rem;">
+    <div class="field">
+      <label>Current Password</label>
+      <input id="cur-pw" type="password" required>
+    </div>
+    <div class="field">
+      <label>New Password (min 8 chars)</label>
+      <input id="new-pw" type="password" minlength="8" required>
+    </div>
+    <button type="submit">Update Password</button>
+    <div id="pw-msg" class="msg"></div>
+  </form>
+</div>
+<div class="card">
+  <h2>Port Policy</h2>
+  <p>Allowed: <code>{{ ports_allow }}</code></p>
+  <p>Denied: <code>{{ ports_deny }}</code></p>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById('pw-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = document.getElementById('pw-msg');
+  msg.textContent = '';
+  try {
+    await api('/api/v1/auth/password', 'POST', {
+      current_password: document.getElementById('cur-pw').value,
+      new_password: document.getElementById('new-pw').value,
+    });
+    msg.className = 'msg ok';
+    msg.textContent = 'Password updated. Redirecting to login...';
+    setTimeout(() => { location.href = '/login'; }, 800);
+  } catch (err) {
+    msg.className = 'msg err';
+    msg.textContent = err.message;
+  }
+});
+</script>
+{% endblock %}

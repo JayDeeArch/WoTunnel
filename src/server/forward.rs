@@ -1,37 +1,124 @@
 use dashmap::DashMap;
 use ipnet::IpNet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
-use crate::common::canonicalize_addr;
 use crate::common::cidr::source_ip_allowed;
 use crate::common::counting_io::CountingIo;
 use crate::common::sockets::{close_with_rst, configure_tcp_nodelay};
-use crate::config::StaticForwardConfig;
+use crate::common::{canonicalize_addr, unix_timestamp_secs};
+use crate::config::{PortPolicy, StaticForwardConfig, ips_conflict};
 use crate::proto::codec::{PrefixedStream, data_header_framed, recv_msg_required, send_msg};
-use crate::proto::{DATA_OPEN_TIMEOUT_SECS, OpenRequest, OpenResponse, ProxyProtocol};
-use crate::server::control::SessionRegistry;
+use crate::proto::{DATA_OPEN_TIMEOUT_SECS, OpenRequest, OpenResponse, Proto, ProxyProtocol, Rule};
+use crate::server::control::{ServerEvent, SessionRegistry};
 use crate::server::stats::{RuleStats, ServerStats};
+use crate::server::store::{ForwardRow, Store, StoreError};
 use crate::server::udp::{UdpAcceptCtx, run_udp_accept_loop};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleRuntimeState {
+    Active,
+    Disabled,
+    BindError(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ForwardSpec {
+    pub id: String,
+    pub client_id: String,
+    pub name: String,
+    pub proto: Proto,
+    pub bind_addr: IpAddr,
+    pub public_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
+    pub proxy_protocol: ProxyProtocol,
+    pub allow_cidrs: Vec<IpNet>,
+    pub max_conns: u32,
+    pub udp_idle_secs: u32,
+    pub unbind_when_offline: bool,
+    pub enabled: bool,
+}
+
+impl From<&ForwardRow> for ForwardSpec {
+    fn from(r: &ForwardRow) -> Self {
+        Self {
+            id: r.id.clone(),
+            client_id: r.client_id.clone(),
+            name: r.name.clone(),
+            proto: r.proto,
+            bind_addr: r.bind_addr,
+            public_port: r.public_port,
+            target_host: r.target_host.clone(),
+            target_port: r.target_port,
+            proxy_protocol: r.proxy_protocol,
+            allow_cidrs: r.allow_cidrs.clone(),
+            max_conns: r.max_conns,
+            udp_idle_secs: r.udp_idle_secs,
+            unbind_when_offline: r.unbind_when_offline,
+            enabled: r.enabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ForwardInput {
+    pub client_id: String,
+    pub name: String,
+    pub proto: Proto,
+    pub bind_addr: IpAddr,
+    pub public_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
+    pub proxy_protocol: ProxyProtocol,
+    pub allow_cidrs: Vec<IpNet>,
+    pub max_conns: Option<u32>,
+    pub udp_idle_secs: Option<u32>,
+    pub unbind_when_offline: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ManageError {
+    #[error("validation error: {0}")]
+    Validation(String),
+    #[error("port policy denied: {0}")]
+    Policy(String),
+    #[error("listener conflict: {0}")]
+    Conflict(String),
+    #[error("bind failed: {0}")]
+    Bind(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("database error: {0}")]
+    Store(#[from] StoreError),
+}
+
 pub struct ActiveForward {
-    pub config: StaticForwardConfig,
+    pub spec: ForwardSpec,
     pub local_tcp_addr: Option<SocketAddr>,
     pub local_udp_addr: Option<SocketAddr>,
     cancel: CancellationToken,
 }
 
+struct BoundSockets {
+    tcp: Option<TcpListener>,
+    udp: Option<Arc<UdpSocket>>,
+}
+
 pub struct ForwardManager {
     forwards: DashMap<String, ActiveForward>,
+    runtime_states: DashMap<String, RuleRuntimeState>,
     registry: Arc<SessionRegistry>,
     stats: Arc<ServerStats>,
     default_max_conns: u32,
     default_max_udp_flows: u32,
+    manage_lock: Mutex<()>,
 }
 
 impl ForwardManager {
@@ -43,10 +130,12 @@ impl ForwardManager {
     ) -> Arc<Self> {
         Arc::new(Self {
             forwards: DashMap::new(),
+            runtime_states: DashMap::new(),
             registry,
             stats,
             default_max_conns,
             default_max_udp_flows,
+            manage_lock: Mutex::new(()),
         })
     }
 
@@ -57,90 +146,351 @@ impl ForwardManager {
     ) -> anyhow::Result<()> {
         for fwd in configs {
             if !fwd.enabled {
+                self.runtime_states
+                    .insert(fwd.id.clone(), RuleRuntimeState::Disabled);
                 continue;
             }
-            self.bind_and_spawn(fwd.clone(), shutdown).await?;
+            let spec = ForwardSpec {
+                id: fwd.id.clone(),
+                client_id: fwd.client_id.clone(),
+                name: if fwd.name.is_empty() {
+                    fwd.id.clone()
+                } else {
+                    fwd.name.clone()
+                },
+                proto: fwd.proto,
+                bind_addr: fwd.bind_addr,
+                public_port: fwd.public_port,
+                target_host: fwd.target_host.clone(),
+                target_port: fwd.target_port,
+                proxy_protocol: fwd.proxy_protocol,
+                allow_cidrs: fwd.allow_cidrs.clone(),
+                max_conns: fwd.max_conns.unwrap_or(self.default_max_conns),
+                udp_idle_secs: fwd.udp_idle_secs.unwrap_or(60),
+                unbind_when_offline: fwd.unbind_when_offline,
+                enabled: fwd.enabled,
+            };
+            let sockets = Self::bind_sockets(&spec)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            self.spawn_bound(spec, sockets, shutdown);
         }
         Ok(())
     }
 
-    pub async fn bind_and_spawn(
+    /// Reconcile all forwards stored in SQLite on startup. Bind failures are recorded
+    /// as `RuleRuntimeState::BindError` instead of crashing the server.
+    pub async fn start_from_store(
         self: &Arc<Self>,
-        fwd: StaticForwardConfig,
+        rows: &[ForwardRow],
         shutdown: &CancellationToken,
-    ) -> anyhow::Result<()> {
-        let cancel = shutdown.child_token();
-        let mut local_tcp_addr = None;
-        let mut local_udp_addr = None;
-        let rule_stats = self.stats.rule(&fwd.id);
+    ) {
+        for row in rows {
+            if !row.enabled {
+                self.runtime_states
+                    .insert(row.id.clone(), RuleRuntimeState::Disabled);
+                continue;
+            }
+            let spec = ForwardSpec::from(row);
+            match Self::bind_sockets(&spec).await {
+                Ok(sockets) => {
+                    self.spawn_bound(spec, sockets, shutdown);
+                }
+                Err(e) => {
+                    warn!(rule_id = %row.id, error = %e, "startup bind failed; marking rule BindError");
+                    self.runtime_states
+                        .insert(row.id.clone(), RuleRuntimeState::BindError(e.to_string()));
+                }
+            }
+        }
+        self.sync_registry_rules_from_rows(rows);
+    }
 
-        if fwd.proto.includes_tcp() {
-            let bind_addr = SocketAddr::new(fwd.bind_addr, fwd.public_port);
-            let listener = TcpListener::bind(bind_addr).await?;
-            let bound_addr = listener.local_addr()?;
-            local_tcp_addr = Some(bound_addr);
-
-            let max_conns = fwd.max_conns.unwrap_or(self.default_max_conns).max(1) as usize;
-            let sem = Arc::new(Semaphore::new(max_conns));
-
-            info!(
-                rule_id = %fwd.id,
-                client_id = %fwd.client_id,
-                listen = %bound_addr,
-                target = %format!("{}:{}", fwd.target_host, fwd.target_port),
-                "bound public TCP listener"
-            );
-
-            let ctx = TcpAcceptCtx {
-                rule_id: fwd.id.clone(),
-                client_id: fwd.client_id.clone(),
-                proxy_protocol: fwd.proxy_protocol,
-                allow_cidrs: fwd.allow_cidrs.clone(),
-                registry: self.registry.clone(),
-                stats: rule_stats.clone(),
-                sem,
-                cancel: cancel.clone(),
-            };
-            tokio::spawn(run_tcp_accept_loop(listener, ctx));
+    pub async fn add_forward_live(
+        self: &Arc<Self>,
+        store: &Store,
+        policy: &PortPolicy,
+        input: ForwardInput,
+        actor: &str,
+        shutdown: &CancellationToken,
+    ) -> Result<ForwardRow, ManageError> {
+        let _guard = self.manage_lock.lock().await;
+        Self::validate_input(&input, policy)?;
+        if store.get_client(&input.client_id).await?.is_none() {
+            return Err(ManageError::NotFound(format!(
+                "client '{}'",
+                input.client_id
+            )));
         }
 
-        if fwd.proto.includes_udp() {
-            let bind_addr = SocketAddr::new(fwd.bind_addr, fwd.public_port);
-            let udp_sock = Arc::new(UdpSocket::bind(bind_addr).await?);
-            let bound_addr = udp_sock.local_addr()?;
-            local_udp_addr = Some(bound_addr);
-
-            info!(
-                rule_id = %fwd.id,
-                client_id = %fwd.client_id,
-                listen = %bound_addr,
-                target = %format!("{}:{}", fwd.target_host, fwd.target_port),
-                "bound public UDP listener"
-            );
-
-            let ctx = UdpAcceptCtx {
-                rule_id: fwd.id.clone(),
-                client_id: fwd.client_id.clone(),
-                allow_cidrs: fwd.allow_cidrs.clone(),
-                udp_idle_secs: u64::from(fwd.udp_idle_secs.unwrap_or(60)),
-                max_udp_flows: self.default_max_udp_flows.max(1) as usize,
-                registry: self.registry.clone(),
-                stats: rule_stats,
-                cancel: cancel.clone(),
-            };
-            tokio::spawn(run_udp_accept_loop(udp_sock, ctx));
-        }
-
-        self.forwards.insert(
-            fwd.id.clone(),
-            ActiveForward {
-                config: fwd,
-                local_tcp_addr,
-                local_udp_addr,
-                cancel,
+        let id = format!("fwd_{}", ulid::Ulid::new());
+        let row = ForwardRow {
+            id: id.clone(),
+            client_id: input.client_id,
+            name: if input.name.trim().is_empty() {
+                id.clone()
+            } else {
+                input.name.trim().to_owned()
             },
-        );
+            proto: input.proto,
+            bind_addr: input.bind_addr,
+            public_port: input.public_port,
+            target_host: input.target_host.trim().to_owned(),
+            target_port: input.target_port,
+            proxy_protocol: input.proxy_protocol,
+            allow_cidrs: input.allow_cidrs,
+            max_conns: input.max_conns.unwrap_or(self.default_max_conns).max(1),
+            udp_idle_secs: input.udp_idle_secs.unwrap_or(60).max(1),
+            unbind_when_offline: input.unbind_when_offline,
+            enabled: input.enabled,
+            created_at: unix_timestamp_secs(),
+        };
+
+        let existing = store.list_forwards().await?;
+        if row.enabled {
+            Self::check_overlap(&existing, &row, None)?;
+        }
+
+        let spec = ForwardSpec::from(&row);
+        let bound = if row.enabled {
+            Some(Self::bind_sockets(&spec).await?)
+        } else {
+            None
+        };
+
+        // Bind-before-commit: if SQLite write fails, `bound` drops cleanly.
+        let inserted = store.insert_forward(row.clone(), actor.to_owned()).await?;
+
+        if let Some(sockets) = bound {
+            self.spawn_bound(spec, sockets, shutdown);
+        } else {
+            self.runtime_states
+                .insert(inserted.id.clone(), RuleRuntimeState::Disabled);
+        }
+
+        let all_rows = store.list_forwards().await?;
+        self.sync_registry_rules_from_rows(&all_rows);
+        if inserted.enabled {
+            self.registry
+                .push_rule_added(&inserted.client_id, inserted.to_wire_rule())
+                .await;
+        }
+        self.registry.emit(ServerEvent::RuleChanged {
+            rule_id: inserted.id.clone(),
+        });
+        Ok(inserted)
+    }
+
+    pub async fn update_forward_live(
+        self: &Arc<Self>,
+        store: &Store,
+        policy: &PortPolicy,
+        id: &str,
+        input: ForwardInput,
+        actor: &str,
+        shutdown: &CancellationToken,
+    ) -> Result<ForwardRow, ManageError> {
+        let _guard = self.manage_lock.lock().await;
+        Self::validate_input(&input, policy)?;
+        let old = store
+            .get_forward(id)
+            .await?
+            .ok_or_else(|| ManageError::NotFound(format!("forward '{id}'")))?;
+        if store.get_client(&input.client_id).await?.is_none() {
+            return Err(ManageError::NotFound(format!(
+                "client '{}'",
+                input.client_id
+            )));
+        }
+
+        let new_row = ForwardRow {
+            id: old.id.clone(),
+            client_id: input.client_id,
+            name: if input.name.trim().is_empty() {
+                old.name.clone()
+            } else {
+                input.name.trim().to_owned()
+            },
+            proto: input.proto,
+            bind_addr: input.bind_addr,
+            public_port: input.public_port,
+            target_host: input.target_host.trim().to_owned(),
+            target_port: input.target_port,
+            proxy_protocol: input.proxy_protocol,
+            allow_cidrs: input.allow_cidrs,
+            max_conns: input.max_conns.unwrap_or(self.default_max_conns).max(1),
+            udp_idle_secs: input.udp_idle_secs.unwrap_or(60).max(1),
+            unbind_when_offline: input.unbind_when_offline,
+            enabled: input.enabled,
+            created_at: old.created_at,
+        };
+
+        let existing = store.list_forwards().await?;
+        if new_row.enabled {
+            Self::check_overlap(&existing, &new_row, Some(id))?;
+        }
+
+        // Stop old listener first so the same port/proto can be rebound cleanly.
+        self.stop_single(id);
+        // Yield briefly to let cancelled accept tasks drop sockets.
+        tokio::task::yield_now().await;
+
+        let spec = ForwardSpec::from(&new_row);
+        let bound = if new_row.enabled {
+            match Self::bind_sockets(&spec).await {
+                Ok(b) => Some(b),
+                Err(bind_err) => {
+                    // Best-effort restore of old listener if it was enabled.
+                    if old.enabled
+                        && let Ok(old_sockets) = Self::bind_sockets(&ForwardSpec::from(&old)).await
+                    {
+                        self.spawn_bound(ForwardSpec::from(&old), old_sockets, shutdown);
+                    }
+                    return Err(bind_err);
+                }
+            }
+        } else {
+            None
+        };
+
+        let updated = match store
+            .update_forward(new_row.clone(), actor.to_owned())
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                drop(bound);
+                if old.enabled
+                    && let Ok(old_sockets) = Self::bind_sockets(&ForwardSpec::from(&old)).await
+                {
+                    self.spawn_bound(ForwardSpec::from(&old), old_sockets, shutdown);
+                }
+                return Err(e.into());
+            }
+        };
+
+        if let Some(sockets) = bound {
+            self.spawn_bound(spec, sockets, shutdown);
+        } else {
+            self.runtime_states
+                .insert(updated.id.clone(), RuleRuntimeState::Disabled);
+        }
+
+        let all_rows = store.list_forwards().await?;
+        self.sync_registry_rules_from_rows(&all_rows);
+
+        if old.client_id != updated.client_id {
+            if old.enabled {
+                self.registry
+                    .push_rule_removed(&old.client_id, &old.id)
+                    .await;
+            }
+            if updated.enabled {
+                self.registry
+                    .push_rule_added(&updated.client_id, updated.to_wire_rule())
+                    .await;
+            }
+        } else if updated.enabled && !old.enabled {
+            self.registry
+                .push_rule_added(&updated.client_id, updated.to_wire_rule())
+                .await;
+        } else if !updated.enabled && old.enabled {
+            self.registry
+                .push_rule_removed(&updated.client_id, &updated.id)
+                .await;
+        } else if updated.enabled {
+            self.registry
+                .push_rule_updated(&updated.client_id, updated.to_wire_rule())
+                .await;
+        }
+
+        self.registry.emit(ServerEvent::RuleChanged {
+            rule_id: updated.id.clone(),
+        });
+        Ok(updated)
+    }
+
+    pub async fn toggle_forward_live(
+        self: &Arc<Self>,
+        store: &Store,
+        policy: &PortPolicy,
+        id: &str,
+        enabled: bool,
+        actor: &str,
+        shutdown: &CancellationToken,
+    ) -> Result<ForwardRow, ManageError> {
+        let row = store
+            .get_forward(id)
+            .await?
+            .ok_or_else(|| ManageError::NotFound(format!("forward '{id}'")))?;
+        let input = ForwardInput {
+            client_id: row.client_id,
+            name: row.name,
+            proto: row.proto,
+            bind_addr: row.bind_addr,
+            public_port: row.public_port,
+            target_host: row.target_host,
+            target_port: row.target_port,
+            proxy_protocol: row.proxy_protocol,
+            allow_cidrs: row.allow_cidrs,
+            max_conns: Some(row.max_conns),
+            udp_idle_secs: Some(row.udp_idle_secs),
+            unbind_when_offline: row.unbind_when_offline,
+            enabled,
+        };
+        self.update_forward_live(store, policy, id, input, actor, shutdown)
+            .await
+    }
+
+    pub async fn delete_forward_live(
+        self: &Arc<Self>,
+        store: &Store,
+        id: &str,
+        actor: &str,
+    ) -> Result<(), ManageError> {
+        let _guard = self.manage_lock.lock().await;
+        let old = store
+            .get_forward(id)
+            .await?
+            .ok_or_else(|| ManageError::NotFound(format!("forward '{id}'")))?;
+
+        self.stop_single(id);
+        self.runtime_states.remove(id);
+        store
+            .delete_forward(id.to_owned(), actor.to_owned())
+            .await?;
+
+        let all_rows = store.list_forwards().await?;
+        self.sync_registry_rules_from_rows(&all_rows);
+        if old.enabled {
+            self.registry
+                .push_rule_removed(&old.client_id, &old.id)
+                .await;
+        }
+        self.registry
+            .emit(ServerEvent::RuleChanged { rule_id: old.id });
         Ok(())
+    }
+
+    pub async fn unbind_client_forwards(&self, client_id: &str) {
+        let _guard = self.manage_lock.lock().await;
+        let ids: Vec<String> = self
+            .forwards
+            .iter()
+            .filter(|e| e.spec.client_id == client_id)
+            .map(|e| e.key().clone())
+            .collect();
+        for id in ids {
+            self.stop_single(&id);
+            self.runtime_states.remove(&id);
+        }
+    }
+
+    pub fn runtime_state(&self, rule_id: &str) -> RuleRuntimeState {
+        self.runtime_states
+            .get(rule_id)
+            .map(|e| e.value().clone())
+            .unwrap_or(RuleRuntimeState::Disabled)
     }
 
     pub fn tcp_addr(&self, rule_id: &str) -> Option<SocketAddr> {
@@ -160,6 +510,166 @@ impl ForwardManager {
             entry.cancel.cancel();
         }
         self.forwards.clear();
+    }
+
+    fn stop_single(&self, id: &str) {
+        if let Some((_, active)) = self.forwards.remove(id) {
+            active.cancel.cancel();
+        }
+    }
+
+    fn sync_registry_rules_from_rows(&self, rows: &[ForwardRow]) {
+        let mut grouped: std::collections::HashMap<String, Vec<Rule>> =
+            std::collections::HashMap::new();
+        for r in rows {
+            if r.enabled {
+                grouped
+                    .entry(r.client_id.clone())
+                    .or_default()
+                    .push(r.to_wire_rule());
+            }
+        }
+        let existing_keys: Vec<String> = self
+            .registry
+            .rules_by_client
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
+        for k in existing_keys {
+            if !grouped.contains_key(&k) {
+                self.registry.set_client_rules(&k, Vec::new());
+            }
+        }
+        for (cid, rules) in grouped {
+            self.registry.set_client_rules(&cid, rules);
+        }
+    }
+
+    fn validate_input(input: &ForwardInput, policy: &PortPolicy) -> Result<(), ManageError> {
+        if input.target_host.trim().is_empty() || input.target_port == 0 {
+            return Err(ManageError::Validation(
+                "target_host and target_port must be valid".into(),
+            ));
+        }
+        if !policy.is_allowed(input.public_port) {
+            return Err(ManageError::Policy(format!(
+                "port {} is not permitted by server port policy",
+                input.public_port
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_overlap(
+        existing: &[ForwardRow],
+        candidate: &ForwardRow,
+        exclude_id: Option<&str>,
+    ) -> Result<(), ManageError> {
+        for other in existing {
+            if Some(other.id.as_str()) == exclude_id || !other.enabled {
+                continue;
+            }
+            if other.public_port == candidate.public_port
+                && other.proto.overlaps(candidate.proto)
+                && ips_conflict(other.bind_addr, candidate.bind_addr)
+            {
+                return Err(ManageError::Conflict(format!(
+                    "conflicts with rule '{}' ({}:{} {})",
+                    other.name, other.bind_addr, other.public_port, other.proto
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn bind_sockets(spec: &ForwardSpec) -> Result<BoundSockets, ManageError> {
+        let addr = SocketAddr::new(spec.bind_addr, spec.public_port);
+        let tcp = if spec.proto.includes_tcp() {
+            Some(
+                TcpListener::bind(addr)
+                    .await
+                    .map_err(|e| ManageError::Bind(format!("TCP {addr}: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let udp = if spec.proto.includes_udp() {
+            Some(Arc::new(UdpSocket::bind(addr).await.map_err(|e| {
+                ManageError::Bind(format!("UDP {addr}: {e}"))
+            })?))
+        } else {
+            None
+        };
+        Ok(BoundSockets { tcp, udp })
+    }
+
+    fn spawn_bound(
+        self: &Arc<Self>,
+        spec: ForwardSpec,
+        sockets: BoundSockets,
+        shutdown: &CancellationToken,
+    ) {
+        let cancel = shutdown.child_token();
+        let rule_stats = self.stats.rule(&spec.id);
+        let mut local_tcp_addr = None;
+        let mut local_udp_addr = None;
+
+        if let Some(listener) = sockets.tcp {
+            local_tcp_addr = listener.local_addr().ok();
+            let sem = Arc::new(Semaphore::new(spec.max_conns.max(1) as usize));
+            info!(
+                rule_id = %spec.id,
+                client_id = %spec.client_id,
+                listen = ?local_tcp_addr,
+                target = %format!("{}:{}", spec.target_host, spec.target_port),
+                "bound public TCP listener"
+            );
+            let ctx = TcpAcceptCtx {
+                rule_id: spec.id.clone(),
+                client_id: spec.client_id.clone(),
+                proxy_protocol: spec.proxy_protocol,
+                allow_cidrs: spec.allow_cidrs.clone(),
+                registry: self.registry.clone(),
+                stats: rule_stats.clone(),
+                sem,
+                cancel: cancel.clone(),
+            };
+            tokio::spawn(run_tcp_accept_loop(listener, ctx));
+        }
+
+        if let Some(udp_sock) = sockets.udp {
+            local_udp_addr = udp_sock.local_addr().ok();
+            info!(
+                rule_id = %spec.id,
+                client_id = %spec.client_id,
+                listen = ?local_udp_addr,
+                target = %format!("{}:{}", spec.target_host, spec.target_port),
+                "bound public UDP listener"
+            );
+            let ctx = UdpAcceptCtx {
+                rule_id: spec.id.clone(),
+                client_id: spec.client_id.clone(),
+                allow_cidrs: spec.allow_cidrs.clone(),
+                udp_idle_secs: u64::from(spec.udp_idle_secs.max(1)),
+                max_udp_flows: self.default_max_udp_flows.max(1) as usize,
+                registry: self.registry.clone(),
+                stats: rule_stats,
+                cancel: cancel.clone(),
+            };
+            tokio::spawn(run_udp_accept_loop(udp_sock, ctx));
+        }
+
+        self.runtime_states
+            .insert(spec.id.clone(), RuleRuntimeState::Active);
+        self.forwards.insert(
+            spec.id.clone(),
+            ActiveForward {
+                spec,
+                local_tcp_addr,
+                local_udp_addr,
+                cancel,
+            },
+        );
     }
 }
 
@@ -193,21 +703,18 @@ async fn run_tcp_accept_loop(listener: TcpListener, ctx: TcpAcceptCtx) {
                 configure_tcp_nodelay(&visitor);
                 let peer = canonicalize_addr(peer_raw);
 
-                // 1. Source CIDR allowlist check before touching client or connection permits.
                 if !source_ip_allowed(&ctx.allow_cidrs, peer.ip()) {
                     ctx.stats.total_conns_acl_denied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     close_with_rst(visitor);
                     continue;
                 }
 
-                // 2. Client online check.
                 let Some(session) = ctx.registry.get_session(&ctx.client_id) else {
                     ctx.stats.total_conns_offline.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     close_with_rst(visitor);
                     continue;
                 };
 
-                // 3. Per-rule max_conns permit.
                 let Ok(permit) = ctx.sem.clone().try_acquire_owned() else {
                     ctx.stats.total_conns_max_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     close_with_rst(visitor);

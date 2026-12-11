@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpStream;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -18,10 +18,19 @@ use crate::proto::{
     PROTO_VER, Rule, RuleClientState,
 };
 use crate::server::stats::ServerStats;
+use crate::server::store::{ClientRow, Store};
 use crate::transport::MuxSession;
 use crate::transport::tls_yamux::accept_tls_yamux;
 
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerEvent {
+    ClientStatus { client_id: String, online: bool },
+    RuleChanged { rule_id: String },
+    ClientChanged { client_id: String },
+}
 
 #[derive(Debug, Clone)]
 pub struct ClientAuthRecord {
@@ -42,6 +51,17 @@ impl From<&StaticClientConfig> for ClientAuthRecord {
     }
 }
 
+impl From<&ClientRow> for ClientAuthRecord {
+    fn from(c: &ClientRow) -> Self {
+        Self {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            token_hash: c.token_hash,
+            enabled: c.enabled,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AuthFailureState {
     failures: u32,
@@ -55,6 +75,9 @@ pub struct SessionHandle {
     pub cmd_tx: mpsc::Sender<ControlMsg>,
     pub cancel: CancellationToken,
     pub rule_states: DashMap<String, RuleClientState>,
+    pub peer_ip: IpAddr,
+    pub client_version: String,
+    pub os: String,
 }
 
 pub struct SessionRegistry {
@@ -63,6 +86,8 @@ pub struct SessionRegistry {
     pub rules_by_client: DashMap<String, Vec<Rule>>,
     pub stats: Arc<ServerStats>,
     pub generation: AtomicU64,
+    pub events: broadcast::Sender<ServerEvent>,
+    store: Option<Arc<Store>>,
     preauth_sem: Arc<Semaphore>,
     max_mux_streams: usize,
     auth_failures: DashMap<IpAddr, AuthFailureState>,
@@ -76,9 +101,28 @@ impl SessionRegistry {
         max_preauth_conns: usize,
         max_mux_streams: usize,
     ) -> Arc<Self> {
+        let records: Vec<ClientAuthRecord> = clients.iter().map(ClientAuthRecord::from).collect();
+        Self::with_records(
+            records,
+            rules_by_client,
+            stats,
+            max_preauth_conns,
+            max_mux_streams,
+            None,
+        )
+    }
+
+    pub fn with_records(
+        records: Vec<ClientAuthRecord>,
+        rules_by_client: Vec<(String, Vec<Rule>)>,
+        stats: Arc<ServerStats>,
+        max_preauth_conns: usize,
+        max_mux_streams: usize,
+        store: Option<Arc<Store>>,
+    ) -> Arc<Self> {
         let auth_records = DashMap::new();
-        for c in clients {
-            auth_records.insert(c.id.clone(), ClientAuthRecord::from(c));
+        for r in records {
+            auth_records.insert(r.id.clone(), r);
         }
 
         let rules_map = DashMap::new();
@@ -86,20 +130,114 @@ impl SessionRegistry {
             rules_map.insert(cid, rules);
         }
 
+        let (events, _) = broadcast::channel(256);
+
         Arc::new(Self {
             sessions: DashMap::new(),
             auth_records,
             rules_by_client: rules_map,
             stats,
             generation: AtomicU64::new(1),
+            events,
+            store,
             preauth_sem: Arc::new(Semaphore::new(max_preauth_conns.max(1))),
             max_mux_streams,
             auth_failures: DashMap::new(),
         })
     }
 
+    pub fn emit(&self, event: ServerEvent) {
+        let _ = self.events.send(event);
+    }
+
     pub fn get_session(&self, client_id: &str) -> Option<Arc<SessionHandle>> {
         self.sessions.get(client_id).map(|e| e.value().clone())
+    }
+
+    pub fn upsert_client_auth(&self, record: ClientAuthRecord) {
+        let client_id = record.id.clone();
+        let enabled = record.enabled;
+        self.auth_records.insert(client_id.clone(), record);
+        if !enabled {
+            self.kick_client(&client_id, KickReason::ClientDisabled);
+        }
+        self.emit(ServerEvent::ClientChanged { client_id });
+    }
+
+    pub fn rotate_client_token(&self, client_id: &str, new_hash: [u8; 32]) {
+        if let Some(mut rec) = self.auth_records.get_mut(client_id) {
+            rec.token_hash = new_hash;
+        }
+        self.kick_client(client_id, KickReason::TokenRevoked);
+        self.emit(ServerEvent::ClientChanged {
+            client_id: client_id.to_owned(),
+        });
+    }
+
+    pub fn remove_client(&self, client_id: &str) {
+        self.auth_records.remove(client_id);
+        self.rules_by_client.remove(client_id);
+        self.kick_client(client_id, KickReason::TokenRevoked);
+        self.emit(ServerEvent::ClientChanged {
+            client_id: client_id.to_owned(),
+        });
+    }
+
+    pub fn kick_client(&self, client_id: &str, reason: KickReason) {
+        if let Some((_, handle)) = self.sessions.remove(client_id) {
+            let c_stats = self.stats.client(client_id);
+            c_stats.online.store(false, Ordering::Relaxed);
+            c_stats
+                .last_seen_unix
+                .store(unix_timestamp_secs(), Ordering::Relaxed);
+            tokio::spawn(async move {
+                let _ = handle.cmd_tx.send(ControlMsg::Kick { reason }).await;
+                handle.cancel.cancel();
+                let _ = handle.mux.close().await;
+            });
+            self.emit(ServerEvent::ClientStatus {
+                client_id: client_id.to_owned(),
+                online: false,
+            });
+        }
+    }
+
+    pub fn set_client_rules(&self, client_id: &str, rules: Vec<Rule>) {
+        self.rules_by_client.insert(client_id.to_owned(), rules);
+    }
+
+    pub async fn push_rule_added(&self, client_id: &str, rule: Rule) {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(session) = self.get_session(client_id) {
+            let _ = session
+                .cmd_tx
+                .send(ControlMsg::RuleAdded { generation, rule })
+                .await;
+        }
+    }
+
+    pub async fn push_rule_updated(&self, client_id: &str, rule: Rule) {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(session) = self.get_session(client_id) {
+            let _ = session
+                .cmd_tx
+                .send(ControlMsg::RuleUpdated { generation, rule })
+                .await;
+        }
+    }
+
+    pub async fn push_rule_removed(&self, client_id: &str, rule_id: &str) {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(session) = self.get_session(client_id) {
+            session.rule_states.remove(rule_id);
+            let _ = session
+                .cmd_tx
+                .send(ControlMsg::RuleRemoved {
+                    generation,
+                    rule_id: rule_id.to_owned(),
+                })
+                .await;
+        }
     }
 
     pub async fn kick_all(&self, reason: KickReason) {
@@ -227,7 +365,6 @@ impl SessionRegistry {
             }
         };
 
-        // Pre-auth phase finished cleanly; release pre-auth slot before entering session loop.
         drop(preauth_permit);
 
         let session_id = new_session_id();
@@ -267,9 +404,11 @@ impl SessionRegistry {
             cmd_tx,
             cancel: session_cancel.clone(),
             rule_states: DashMap::new(),
+            peer_ip,
+            client_version: client_version.clone(),
+            os: os.clone(),
         });
 
-        // Atomically replace any stale session for the same client_id.
         if let Some(old) = self.sessions.insert(record.id.clone(), handle.clone()) {
             warn!(client_id = %record.id, old_session = %old.session_id, new_session = %session_id, "replacing existing client session");
             let _ = old.cmd_tx.try_send(ControlMsg::Kick {
@@ -282,11 +421,23 @@ impl SessionRegistry {
             });
         }
 
+        let now = unix_timestamp_secs();
         let c_stats = self.stats.client(&record.id);
         c_stats.online.store(true, Ordering::Relaxed);
-        c_stats
-            .last_seen_unix
-            .store(unix_timestamp_secs(), Ordering::Relaxed);
+        c_stats.last_seen_unix.store(now, Ordering::Relaxed);
+        if let Some(store) = &self.store {
+            let store = store.clone();
+            let cid = record.id.clone();
+            let ip_s = Some(peer_ip.to_string());
+            let ver_s = Some(client_version.clone());
+            tokio::spawn(async move {
+                let _ = store.update_client_presence(cid, now, ip_s, ver_s).await;
+            });
+        }
+        self.emit(ServerEvent::ClientStatus {
+            client_id: record.id.clone(),
+            online: true,
+        });
 
         info!(
             client_id = %record.id,
@@ -303,7 +454,7 @@ impl SessionRegistry {
         let mut ping_tick =
             tokio::time::interval(Duration::from_secs(u64::from(HEARTBEAT_INTERVAL_SECS)));
         ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ping_tick.tick().await; // consume initial immediate tick
+        ping_tick.tick().await;
 
         let mut last_rx = tokio::time::Instant::now();
         let timeout_dur = Duration::from_secs(HEARTBEAT_TIMEOUT_SECS);
@@ -332,7 +483,8 @@ impl SessionRegistry {
                                 }
                                 ControlMsg::RuleStatus { rule_id, state } => {
                                     debug!(client_id = %record.id, %rule_id, ?state, "updated rule status");
-                                    handle.rule_states.insert(rule_id, state);
+                                    handle.rule_states.insert(rule_id.clone(), state);
+                                    self.emit(ServerEvent::RuleChanged { rule_id });
                                 }
                                 _ => {}
                             }
@@ -342,7 +494,7 @@ impl SessionRegistry {
                             break;
                         }
                         Err(e) => {
-                            debug!(client_id = %record.id, %session_id, error = %e, "control stream read error");
+                            debug!(client_id = %record.id, %session_id, error = %e, "control stream error");
                             break;
                         }
                     }
@@ -376,16 +528,25 @@ impl SessionRegistry {
             }
         }
 
-        // Only remove if we are still the active session for this client_id.
         let removed_self = self
             .sessions
             .remove_if(&record.id, |_, current| current.session_id == session_id)
             .is_some();
         if removed_self {
+            let end_ts = unix_timestamp_secs();
             c_stats.online.store(false, Ordering::Relaxed);
-            c_stats
-                .last_seen_unix
-                .store(unix_timestamp_secs(), Ordering::Relaxed);
+            c_stats.last_seen_unix.store(end_ts, Ordering::Relaxed);
+            if let Some(store) = &self.store {
+                let store = store.clone();
+                let cid = record.id.clone();
+                tokio::spawn(async move {
+                    let _ = store.update_client_presence(cid, end_ts, None, None).await;
+                });
+            }
+            self.emit(ServerEvent::ClientStatus {
+                client_id: record.id.clone(),
+                online: false,
+            });
         }
 
         let _ = mux.close().await;

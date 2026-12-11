@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}PortLink{% endblock %}</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      padding: 0.75rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    .brand { font-weight: 700; font-size: 1.1rem; color: var(--accent); text-decoration: none; }
+    nav { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.95rem;
+      padding: 0.25rem 0.5rem;
+      border-radius: 6px;
+    }
+    nav a:hover, nav a.active { color: var(--text); background: rgba(56, 189, 248, 0.12); }
+    main { max-width: 1180px; margin: 1.5rem auto; padding: 0 1.25rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1.25rem;
+    }
+    .stat-label { color: var(--muted); font-size: 0.85rem; }
+    .stat-val { font-size: 1.7rem; font-weight: 700; margin-top: 0.25rem; }
+    h1, h2 { margin: 0 0 0.9rem 0; font-weight: 600; }
+    h1 { font-size: 1.4rem; }
+    h2 { font-size: 1.1rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+    th, td { text-align: left; padding: 0.6rem 0.5rem; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 0.82rem; text-transform: uppercase; }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: #0b1120;
+      padding: 0.15rem 0.35rem;
+      border-radius: 4px;
+      font-size: 0.85rem;
+    }
+    pre { padding: 0.85rem; overflow-x: auto; border: 1px solid var(--border); }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+    .b-ok { background: rgba(34, 197, 94, 0.18); color: #4ade80; }
+    .b-warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .b-err { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+    .b-muted { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+    input, select {
+      background: #0b1120;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.45rem 0.65rem;
+      font-size: 0.92rem;
+    }
+    button {
+      background: var(--accent);
+      color: #0f172a;
+      border: none;
+      border-radius: 6px;
+      padding: 0.45rem 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 0.88rem;
+    }
+    button.secondary { background: #334155; color: var(--text); }
+    button.danger { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
+    .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: flex-end; }
+    .field { display: flex; flex-direction: column; gap: 0.25rem; }
+    .field label { font-size: 0.8rem; color: var(--muted); }
+    .msg { margin-top: 0.65rem; font-size: 0.9rem; }
+    .msg.err { color: #f87171; }
+    .msg.ok { color: #4ade80; }
+  </style>
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">PortLink</a>
+    {% if logged_in %}
+    <nav>
+      <a href="/" class="{% if active_nav == "dashboard" %}active{% endif %}">Dashboard</a>
+      <a href="/clients" class="{% if active_nav == "clients" %}active{% endif %}">Clients</a>
+      <a href="/forwards" class="{% if active_nav == "forwards" %}active{% endif %}">Forwards</a>
+      <a href="/audit" class="{% if active_nav == "audit" %}active{% endif %}">Audit</a>
+      <a href="/settings" class="{% if active_nav == "settings" %}active{% endif %}">Settings</a>
+      <button class="secondary" onclick="logout()">Logout</button>
+    </nav>
+    {% endif %}
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+  <script>
+    window.CSRF_TOKEN = "{{ csrf_token }}";
+    async function api(url, method = 'GET', body = null) {
+      const opts = {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+      };
+      if (window.CSRF_TOKEN) opts.headers['X-CSRF-Token'] = window.CSRF_TOKEN;
+      if (body !== null) opts.body = JSON.stringify(body);
+      const res = await fetch(url, opts);
+      const text = await res.text();
+      let data = {};
+      try { data = text ? JSON.parse(text) : {}; } catch {}
+      if (!res.ok) throw new Error(data.error || text || ('HTTP ' + res.status));
+      return data;
+    }
+    async function logout() {
+      try { await api('/api/v1/auth/logout', 'POST'); } catch {}
+      location.href = '/login';
+    }
+  </script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

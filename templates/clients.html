@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}Clients — PortLink{% endblock %}
+{% block content %}
+<h1>Clients</h1>
+<div class="card">
+  <h2>New Client</h2>
+  <form id="create-client-form" class="row">
+    <div class="field">
+      <label>Name</label>
+      <input id="client-name" placeholder="home-server" required>
+    </div>
+    <button type="submit">Create Client</button>
+  </form>
+  <div id="token-box" style="display:none;margin-top:1rem;">
+    <div class="msg ok">Client created. Copy this config now — the token is shown only once:</div>
+    <pre id="token-snippet"></pre>
+  </div>
+  <div id="client-msg" class="msg"></div>
+</div>
+
+<div class="card">
+  <h2>Registered Clients</h2>
+  <table>
+    <thead>
+      <tr><th>Name</th><th>ID</th><th>Status</th><th>RTT</th><th>Version / IP</th><th>Actions</th></tr>
+    </thead>
+    <tbody>
+      {% for c in clients %}
+      <tr>
+        <td>{{ c.name }}</td>
+        <td><code>{{ c.id }}</code></td>
+        <td>
+          {% if !c.enabled %}
+            <span class="badge b-muted">Disabled</span>
+          {% else if c.online %}
+            <span class="badge b-ok">Online</span>
+          {% else %}
+            <span class="badge b-warn">Offline</span>
+          {% endif %}
+        </td>
+        <td>{% if c.online %}{{ c.rtt_ms }} ms{% else %}—{% endif %}</td>
+        <td>{{ c.version }} / {{ c.last_ip }}</td>
+        <td class="row">
+          <button class="secondary" onclick="toggleClient('{{ c.id }}', {{ !c.enabled }})">{% if c.enabled %}Disable{% else %}Enable{% endif %}</button>
+          <button class="secondary" onclick="rotateToken('{{ c.id }}')">Rotate Token</button>
+          <button class="danger" onclick="deleteClient('{{ c.id }}')">Delete</button>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.getElementById('create-client-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = document.getElementById('client-msg');
+  msg.textContent = '';
+  try {
+    const res = await api('/api/v1/clients', 'POST', { name: document.getElementById('client-name').value });
+    document.getElementById('token-box').style.display = 'block';
+    document.getElementById('token-snippet').textContent = res.client_toml;
+    document.getElementById('client-name').value = '';
+  } catch (err) {
+    msg.className = 'msg err';
+    msg.textContent = err.message;
+  }
+});
+async function toggleClient(id, enabled) {
+  await api('/api/v1/clients/' + id, 'PATCH', { enabled });
+  location.reload();
+}
+async function rotateToken(id) {
+  if (!confirm('Rotate token and kick existing session?')) return;
+  const res = await api('/api/v1/clients/' + id + '/rotate-token', 'POST');
+  document.getElementById('token-box').style.display = 'block';
+  document.getElementById('token-snippet').textContent = res.client_toml;
+}
+async function deleteClient(id) {
+  if (!confirm('Delete this client and all its forwards?')) return;
+  await api('/api/v1/clients/' + id, 'DELETE');
+  location.reload();
+}
+</script>
+{% endblock %}
