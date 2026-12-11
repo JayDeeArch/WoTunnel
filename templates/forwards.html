@@ -4,6 +4,7 @@
 <h1>Forwards</h1>
 <div class="card">
   <h2>Add Forward Rule</h2>
+  <p class="msg err">Forwards bind on all interfaces by default and accept connections from any source IP. Expose a service only if it is intended to be public.</p>
   <form id="create-fwd-form" class="row">
     <div class="field">
       <label>Name</label>
@@ -93,6 +94,7 @@
 <script>
 document.getElementById('create-fwd-form').addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (!confirm('This forward will be reachable on the public interfaces from any source IP. Continue only if the target service is secured for public access.')) return;
   const msg = document.getElementById('fwd-msg');
   msg.textContent = '';
   try {

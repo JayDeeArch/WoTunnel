@@ -7,6 +7,8 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 const MAX_SESSIONS: usize = 64;
+const MAX_LOGIN_RATE_ENTRIES: usize = 4096;
+const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(12 * 3600);
 const SESSION_MAX_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 pub const SESSION_COOKIE_NAME: &str = "portlink_session";
@@ -95,29 +97,55 @@ impl SessionStore {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LoginBucket {
+    failures: u32,
+    window_started: Instant,
+    blocked_until: Instant,
+}
+
 #[derive(Default)]
 pub struct LoginRateLimiter {
-    attempts: DashMap<IpAddr, (u32, Instant)>,
+    attempts: DashMap<IpAddr, LoginBucket>,
 }
 
 impl LoginRateLimiter {
     pub fn check_allowed(&self, ip: IpAddr) -> bool {
-        if let Some(entry) = self.attempts.get(&ip) {
-            let (count, until) = *entry.value();
-            if count >= 5 && Instant::now() < until {
-                return false;
-            }
-        }
-        true
+        let now = Instant::now();
+        self.attempts.get(&ip).is_none_or(|entry| {
+            let bucket = *entry.value();
+            now.duration_since(bucket.window_started) >= LOGIN_FAILURE_WINDOW
+                || now >= bucket.blocked_until
+        })
     }
 
     pub fn record_failure(&self, ip: IpAddr) {
-        let mut entry = self.attempts.entry(ip).or_insert((0, Instant::now()));
-        entry.0 = entry.0.saturating_add(1);
-        if entry.0 >= 5 {
-            let shift = (entry.0 - 5).min(5);
-            let secs = (2u64 << shift).min(60);
-            entry.1 = Instant::now() + Duration::from_secs(secs);
+        let now = Instant::now();
+        if !self.attempts.contains_key(&ip) && self.attempts.len() >= MAX_LOGIN_RATE_ENTRIES {
+            if let Some(oldest) = self
+                .attempts
+                .iter()
+                .min_by_key(|entry| entry.value().window_started)
+                .map(|entry| *entry.key())
+            {
+                self.attempts.remove(&oldest);
+            }
+        }
+        let mut entry = self.attempts.entry(ip).or_insert(LoginBucket {
+            failures: 0,
+            window_started: now,
+            blocked_until: now,
+        });
+        if now.duration_since(entry.window_started) >= LOGIN_FAILURE_WINDOW {
+            entry.failures = 0;
+            entry.window_started = now;
+            entry.blocked_until = now;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= 5 {
+            let shift = (entry.failures - 5).min(7);
+            let secs = (2u64 << shift).min(300);
+            entry.blocked_until = now + Duration::from_secs(secs);
         }
     }
 

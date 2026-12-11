@@ -23,6 +23,7 @@ use crate::transport::MuxSession;
 use crate::transport::tls_yamux::accept_tls_yamux;
 
 const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_AUTH_FAILURE_ENTRIES: usize = 4096;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -258,6 +259,16 @@ impl SessionRegistry {
     }
 
     fn record_auth_failure(&self, ip: IpAddr) {
+        if !self.auth_failures.contains_key(&ip)
+            && self.auth_failures.len() >= MAX_AUTH_FAILURE_ENTRIES
+            && let Some(oldest) = self
+                .auth_failures
+                .iter()
+                .min_by_key(|entry| entry.value().blocked_until)
+                .map(|entry| *entry.key())
+        {
+            self.auth_failures.remove(&oldest);
+        }
         let mut entry = self.auth_failures.entry(ip).or_insert(AuthFailureState {
             failures: 0,
             blocked_until: Instant::now(),

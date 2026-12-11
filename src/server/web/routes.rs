@@ -1,6 +1,8 @@
 use askama::Template;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, patch, post};
@@ -165,7 +167,29 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(api_get_settings).patch(api_update_settings),
         )
         .route("/api/v1/events", get(api_events))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 // ============================================================================
@@ -483,6 +507,19 @@ async fn api_login(
             .into_response();
     }
 
+    if req.username.is_empty()
+        || req.username.len() > 128
+        || req.password.is_empty()
+        || req.password.len() > 1024
+    {
+        st.login_limiter.record_failure(ip);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid username or password" })),
+        )
+            .into_response();
+    }
+
     let user_opt = match st.store.get_admin_user(&req.username).await {
         Ok(u) => u,
         Err(e) => {
@@ -516,7 +553,7 @@ async fn api_login(
         ""
     };
     let cookie = format!(
-        "{}={}; HttpOnly; SameSite=Strict; Path=/{}",
+        "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800{}",
         SESSION_COOKIE_NAME, session.id, secure_attr
     );
 
@@ -535,9 +572,14 @@ async fn api_logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
     if let Ok(session) = authenticate_api(&st, &headers, true) {
         st.sessions.remove(&session.id);
     }
+    let secure_attr = if st.config.web.behind_tls_proxy {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie = format!(
-        "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-        SESSION_COOKIE_NAME
+        "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}",
+        SESSION_COOKIE_NAME, secure_attr
     );
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
