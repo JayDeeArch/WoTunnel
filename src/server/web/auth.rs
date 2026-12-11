@@ -121,15 +121,15 @@ impl LoginRateLimiter {
 
     pub fn record_failure(&self, ip: IpAddr) {
         let now = Instant::now();
-        if !self.attempts.contains_key(&ip) && self.attempts.len() >= MAX_LOGIN_RATE_ENTRIES {
-            if let Some(oldest) = self
+        if !self.attempts.contains_key(&ip)
+            && self.attempts.len() >= MAX_LOGIN_RATE_ENTRIES
+            && let Some(oldest) = self
                 .attempts
                 .iter()
                 .min_by_key(|entry| entry.value().window_started)
                 .map(|entry| *entry.key())
-            {
-                self.attempts.remove(&oldest);
-            }
+        {
+            self.attempts.remove(&oldest);
         }
         let mut entry = self.attempts.entry(ip).or_insert(LoginBucket {
             failures: 0,
