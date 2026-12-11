@@ -16,7 +16,7 @@ PortLink is a Rust 2024 reverse TCP/UDP forwarder. The server is supported on Li
 
 ## Coding Style & Naming Conventions
 
-Use stable Rust 1.85+ and edition 2024 conventions enforced by `rustfmt`. Use four-space indentation, `snake_case` for modules/functions/variables, and `UpperCamelCase` for types/traits. Keep client/server code behind their Cargo feature flags. Unsafe code is forbidden.
+Use stable Rust 1.89+ and edition 2024 conventions enforced by `rustfmt`. Use four-space indentation, `snake_case` for modules/functions/variables, and `UpperCamelCase` for types/traits. Keep client/server code behind their Cargo feature flags. Unsafe code is forbidden.
 
 ## Testing Guidelines
 

@@ -4,6 +4,8 @@ use rustls::SignatureScheme;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 #[cfg(feature = "server")]
 use rustls::pki_types::PrivateKeyDer;
+#[cfg(feature = "server")]
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -256,18 +258,13 @@ fn load_pem_pair(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TransportError> {
-    let cert_bytes = std::fs::read(cert_path)?;
-    let key_bytes = std::fs::read(key_path)?;
-
-    let mut cert_reader = std::io::BufReader::new(cert_bytes.as_slice());
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| TransportError::Tls(format!("invalid cert PEM: {e}")))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| TransportError::Tls(format!("invalid cert PEM: {e}")))?;
 
-    let mut key_reader = std::io::BufReader::new(key_bytes.as_slice());
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| TransportError::Tls(format!("invalid key PEM: {e}")))?
-        .ok_or_else(|| TransportError::Tls("no private key found in key PEM".into()))?;
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| TransportError::Tls(format!("invalid key PEM: {e}")))?;
 
     Ok((certs, key))
 }
@@ -560,6 +557,18 @@ mod tests {
         let formatted = format_spki_fingerprint(&fp);
         assert!(formatted.starts_with("sha256:"));
         assert_eq!(formatted.len(), "sha256:".len() + 64);
+    }
+
+    #[test]
+    fn pem_pair_loads_generated_certificate_and_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cert_path = tmp.path().join("server.crt");
+        let key_path = tmp.path().join("server.key");
+        generate_and_save_self_signed(&cert_path, &key_path).unwrap();
+
+        let (certs, key) = load_pem_pair(&cert_path, &key_path).unwrap();
+        assert_eq!(certs.len(), 1);
+        assert!(!key.secret_der().is_empty());
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 name = "portlink"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Lightweight, multithreaded reverse TCP/UDP port forwarder"
 license = "MIT OR Apache-2.0"
 
@@ -12,7 +12,6 @@ server = [
     "dep:rcgen",
     "dep:subtle",
     "dep:dashmap",
-    "dep:rustls-pemfile",
     "dep:rusqlite",
     "dep:axum",
     "dep:askama",
@@ -41,9 +40,8 @@ mimalloc = { version = "0.1", optional = true }
 postcard = { version = "1", features = ["use-std"] }
 rand = "0.8"
 rcgen = { version = "0.13", optional = true }
-rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
-rustls-pemfile = { version = "2", optional = true }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
