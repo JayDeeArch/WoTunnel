@@ -7,9 +7,9 @@ use std::sync::Arc;
 use crate::server::web::AppState;
 use crate::server::web::auth::authenticate_page;
 use crate::server::web::views::{
-    AuditView, ClientView, ForwardView, build_client_views, build_forward_views,
-    classify_audit_action, compute_dashboard_snapshot, effective_port_specs, format_bytes,
-    format_utc_timestamp,
+    AuditView, ClientView, ForwardView, HttpsRouteView, build_client_views, build_forward_views,
+    build_https_route_views, classify_audit_action, compute_dashboard_snapshot,
+    effective_port_specs, format_bytes, format_utc_timestamp,
 };
 
 #[derive(Template)]
@@ -30,11 +30,14 @@ struct DashboardTemplate {
     clients_total: usize,
     forwards_active: usize,
     forwards_total: usize,
+    https_routes_active: usize,
+    https_routes_total: usize,
     active_tcp_conns: u64,
     active_udp_flows: u64,
     total_rx_human: String,
     total_tx_human: String,
     control_addr: String,
+    https_proxy_addr: String,
     spki_fingerprint: String,
     clients: Vec<ClientView>,
     forwards: Vec<ForwardView>,
@@ -60,6 +63,19 @@ struct ForwardsTemplate {
 }
 
 #[derive(Template)]
+#[template(path = "https.html")]
+struct HttpsTemplate {
+    logged_in: bool,
+    active_nav: &'static str,
+    csrf_token: String,
+    proxy_enabled: bool,
+    https_bind: String,
+    http_bind: String,
+    clients: Vec<ClientView>,
+    routes: Vec<HttpsRouteView>,
+}
+
+#[derive(Template)]
 #[template(path = "audit.html")]
 struct AuditTemplate {
     logged_in: bool,
@@ -78,6 +94,8 @@ struct SettingsTemplate {
     ports_deny: String,
     control_port: u16,
     web_port: u16,
+    behind_tls_proxy: bool,
+    trusted_proxies: String,
 }
 
 fn render_html<T: Template>(tpl: T) -> Response {
@@ -118,11 +136,17 @@ pub async fn page_dashboard(State(st): State<Arc<AppState>>, headers: HeaderMap)
         clients_total: snap.clients_total,
         forwards_active: snap.forwards_active,
         forwards_total: snap.forwards_total,
+        https_routes_active: snap.https_routes_active,
+        https_routes_total: snap.https_routes_total,
         active_tcp_conns: snap.active_tcp_conns,
         active_udp_flows: snap.active_udp_flows,
         total_rx_human: format_bytes(snap.total_rx_bytes),
         total_tx_human: format_bytes(snap.total_tx_bytes),
         control_addr: st.control_addr.to_string(),
+        https_proxy_addr: st
+            .https_proxy_addr
+            .map(|a| a.to_string())
+            .unwrap_or_default(),
         spki_fingerprint: st.spki_fingerprint.clone(),
         clients,
         forwards,
@@ -153,6 +177,29 @@ pub async fn page_forwards(State(st): State<Arc<AppState>>, headers: HeaderMap) 
         csrf_token: session.csrf_token,
         clients: build_client_views(&st).await,
         forwards: build_forward_views(&st).await,
+    })
+}
+
+pub async fn page_https(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let session = match authenticate_page(&st, &headers) {
+        Ok(s) => s,
+        Err(r) => return r.into_response(),
+    };
+    render_html(HttpsTemplate {
+        logged_in: true,
+        active_nav: "https",
+        csrf_token: session.csrf_token,
+        proxy_enabled: st.https_proxy_addr.is_some(),
+        https_bind: st
+            .https_proxy_addr
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| st.config.https_proxy.https_bind.to_string()),
+        http_bind: st
+            .http_redirect_addr
+            .map(|a| a.to_string())
+            .unwrap_or_default(),
+        clients: build_client_views(&st).await,
+        routes: build_https_route_views(&st).await,
     })
 }
 
@@ -188,6 +235,14 @@ pub async fn page_settings(State(st): State<Arc<AppState>>, headers: HeaderMap) 
         Err(r) => return r.into_response(),
     };
     let (allow, deny) = effective_port_specs(&st).await;
+    let trusted_proxies = st
+        .config
+        .web
+        .trusted_proxies
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     render_html(SettingsTemplate {
         logged_in: true,
         active_nav: "settings",
@@ -196,5 +251,7 @@ pub async fn page_settings(State(st): State<Arc<AppState>>, headers: HeaderMap) 
         ports_deny: deny.join(", "),
         control_port: st.control_addr.port(),
         web_port: st.config.web.bind.port(),
+        behind_tls_proxy: st.config.web.behind_tls_proxy,
+        trusted_proxies,
     })
 }

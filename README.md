@@ -88,17 +88,45 @@ The client initiates the connection to the server, so it does not need an inboun
 
 Once the client appears online, open **Forwards** in the web UI to add, edit, filter, toggle, or delete rules live. Choose TCP, UDP, or both; a public bind address and port on the server; optional source CIDR restrictions; PROXY protocol (v1/v2); and the target host and port reachable from the client. The server binds the public listener and pushes the rule to the client without a restart. Confirm the selected public port is permitted by the server port policy (editable under **Settings**) and is reachable through your firewall.
 
+## Built-in HTTPS reverse proxy (tunneled web services)
+
+PortLink includes an optional built-in HTTPS reverse proxy that terminates TLS 1.2/1.3 on `:443` (with optional `:80` → HTTPS `308` redirects) and routes incoming HTTP/1.1 and WebSocket traffic by `Host` / SNI hostname (exact domains like `app.example.com` or single-level wildcards like `*.example.com`) to any connected client:
+
+```toml
+[https_proxy]
+enabled = true
+https_bind = "0.0.0.0:443"
+http_bind = "0.0.0.0:80"
+
+[https_proxy.tls]
+mode = "files" # or "self_signed" for local testing
+cert_path = "/etc/letsencrypt/live/example.com/fullchain.pem"
+key_path = "/etc/letsencrypt/live/example.com/privkey.pem"
+```
+
+Once enabled, manage domain routes live under **HTTPS Proxy** in the web UI (or via `[[https_routes]]` in `server.toml`). PortLink injects `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto: https`, and `X-Forwarded-Host`, supports per-route source CIDR allowlists, and reuses the existing client ACL without requiring client upgrades.
+
+## External HTTPS reverse proxy for the Web UI
+
+To expose PortLink's own management console over HTTPS, set `behind_tls_proxy = true` (and `trusted_proxies`) under `[web]` in `server.toml`. This enables `Secure` cookies, `Strict-Transport-Security` (HSTS), unbuffered SSE (`X-Accel-Buffering: no`), and anti-spoofing `X-Forwarded-For` IP extraction for login rate limiting.
+
+Ready-to-use deployment templates are provided in `deploy/`:
+- **Caddy (automatic Let's Encrypt HTTPS)**: [deploy/Caddyfile](deploy/Caddyfile)
+- **Nginx**: [deploy/nginx.conf](deploy/nginx.conf)
+- **Docker Compose (PortLink + Caddy)**: [deploy/docker-compose.yml](deploy/docker-compose.yml) and [deploy/Dockerfile](deploy/Dockerfile)
+
 Unauthenticated health endpoints are available at `/healthz` and `/readyz`; Prometheus metrics are at `/metrics`.
 
 ## Repository layout
 
 - `src/common/`, `src/proto/`, `src/transport/` — shared networking utilities, wire protocol, and TLS 1.3 + yamux transport
 - `src/client/` — NAT-friendly reverse-tunnel client (`--features client`)
-- `src/server/` — control plane, TCP/UDP forwarders, SQLite store, and modular web console (`src/server/web/`) (`--features server`)
+- `src/server/` — control plane, TCP/UDP forwarders, built-in HTTPS reverse proxy (`https_proxy.rs`), SQLite store, and modular web console (`src/server/web/`) (`--features server`)
 - `templates/` and `static/` — Askama HTML templates and embedded CSS/JS assets served with strict CSP
 - `migrations/` — SQLite schema migrations
+- `deploy/` — Caddy, Nginx, Dockerfile, and Docker Compose HTTPS reverse-proxy setups
 - `examples/` — documented starter `server.toml` and `client.toml` templates
-- `tests/` — end-to-end TCP, UDP, and management API integration tests
+- `tests/` — end-to-end TCP, UDP, HTTPS reverse proxy, and management API integration tests
 
 ## Development
 

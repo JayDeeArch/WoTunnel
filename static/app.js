@@ -237,6 +237,7 @@
       const elClientsMeter = document.getElementById('stat-clients-meter');
       const elFwds = document.getElementById('stat-forwards');
       const elFwdsMeter = document.getElementById('stat-forwards-meter');
+      const elHttpsSub = document.getElementById('stat-https-sub');
       const elTcp = document.getElementById('stat-tcp');
       const elUdp = document.getElementById('stat-udp');
       const elRx = document.getElementById('stat-rx');
@@ -251,6 +252,9 @@
       if (elFwdsMeter) {
         elFwdsMeter.max = Math.max(1, d.forwards_total);
         elFwdsMeter.value = d.forwards_active;
+      }
+      if (elHttpsSub && typeof d.https_routes_active === 'number') {
+        elHttpsSub.textContent = `${d.https_routes_active} / ${d.https_routes_total} HTTPS routes`;
       }
       if (elTcp) elTcp.textContent = String(d.active_tcp_conns);
       if (elUdp) elUdp.textContent = String(d.active_udp_flows);
@@ -631,5 +635,128 @@
         msg.textContent = err.message;
       }
     });
+  }
+
+  // --------------------------------------------------------------------------
+  // HTTPS Reverse Proxy page
+  // --------------------------------------------------------------------------
+  const createHttpsForm = document.getElementById('create-https-form');
+  if (createHttpsForm) {
+    createHttpsForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const msg = document.getElementById('https-msg');
+      msg.textContent = '';
+      msg.className = 'msg';
+      const allowCidrs = parseCidrList(document.getElementById('hr-allow-cidrs').value);
+      const maxConnsRaw = document.getElementById('hr-max-conns').value.trim();
+
+      try {
+        await api('/api/v1/https-routes', 'POST', {
+          name: document.getElementById('hr-name').value.trim(),
+          client_id: document.getElementById('hr-client').value,
+          hostname: document.getElementById('hr-hostname').value.trim(),
+          target_host: document.getElementById('hr-thost').value.trim(),
+          target_port: Number(document.getElementById('hr-tport').value),
+          allow_cidrs: allowCidrs,
+          preserve_host: document.getElementById('hr-preserve-host').checked,
+          max_conns: maxConnsRaw ? Number(maxConnsRaw) : null,
+          enabled: true,
+        });
+        location.reload();
+      } catch (err) {
+        msg.className = 'msg err';
+        msg.textContent = err.message;
+      }
+    });
+  }
+
+  const editHttpsModal = document.getElementById('edit-https-modal');
+  const editHttpsForm = document.getElementById('edit-https-form');
+  if (editHttpsForm && editHttpsModal) {
+    editHttpsForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const id = document.getElementById('ehr-id').value;
+      const msg = document.getElementById('ehr-msg');
+      msg.textContent = '';
+      msg.className = 'msg';
+      try {
+        await api(`/api/v1/https-routes/${encodeURIComponent(id)}`, 'PATCH', {
+          name: document.getElementById('ehr-name').value.trim(),
+          client_id: document.getElementById('ehr-client').value,
+          hostname: document.getElementById('ehr-hostname').value.trim(),
+          target_host: document.getElementById('ehr-thost').value.trim(),
+          target_port: Number(document.getElementById('ehr-tport').value),
+          allow_cidrs: parseCidrList(document.getElementById('ehr-allow-cidrs').value),
+          preserve_host: document.getElementById('ehr-preserve-host').checked,
+          max_conns: Number(document.getElementById('ehr-max-conns').value) || null,
+          enabled: document.getElementById('ehr-enabled').checked,
+        });
+        editHttpsModal.close('confirm');
+        location.reload();
+      } catch (err) {
+        msg.className = 'msg err';
+        msg.textContent = err.message;
+      }
+    });
+  }
+
+  if (document.getElementById('https-table')) {
+    document.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-https-action]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-https-action');
+      const id = btn.getAttribute('data-id');
+
+      try {
+        if (action === 'toggle') {
+          const enabled = btn.getAttribute('data-enabled') === 'true';
+          await api(`/api/v1/https-routes/${encodeURIComponent(id)}/toggle`, 'POST', { enabled });
+          location.reload();
+        } else if (action === 'edit' && editHttpsModal) {
+          document.getElementById('ehr-id').value = id;
+          document.getElementById('ehr-name').value = btn.getAttribute('data-name') || '';
+          document.getElementById('ehr-client').value = btn.getAttribute('data-client-id') || '';
+          document.getElementById('ehr-hostname').value = btn.getAttribute('data-hostname') || '';
+          document.getElementById('ehr-thost').value = btn.getAttribute('data-thost') || '';
+          document.getElementById('ehr-tport').value = btn.getAttribute('data-tport') || '';
+          document.getElementById('ehr-allow-cidrs').value = btn.getAttribute('data-cidrs') || '';
+          document.getElementById('ehr-max-conns').value = btn.getAttribute('data-max-conns') || '';
+          document.getElementById('ehr-preserve-host').checked =
+            btn.getAttribute('data-preserve-host') === 'true';
+          document.getElementById('ehr-enabled').checked =
+            btn.getAttribute('data-enabled') === 'true';
+          const msg = document.getElementById('ehr-msg');
+          if (msg) msg.textContent = '';
+          editHttpsModal.showModal();
+        } else if (action === 'delete') {
+          const name = btn.getAttribute('data-name') || id;
+          const ok = await confirmAction({
+            title: 'Delete HTTPS Route',
+            message: `Permanently delete HTTPS route for "${name}"?`,
+            confirmLabel: 'Delete Route',
+            danger: true,
+          });
+          if (!ok) return;
+          await api(`/api/v1/https-routes/${encodeURIComponent(id)}`, 'DELETE');
+          location.reload();
+        }
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    });
+
+    const httpsSearch = document.getElementById('https-search');
+    const httpsStatus = document.getElementById('https-status-filter');
+    function filterHttpsRoutes() {
+      const q = (httpsSearch ? httpsSearch.value : '').trim().toLowerCase();
+      const st = httpsStatus ? httpsStatus.value : 'all';
+      document.querySelectorAll('#https-table tbody tr[data-search]').forEach((row) => {
+        const matchQ = !q || (row.getAttribute('data-search') || '').toLowerCase().includes(q);
+        const matchSt = st === 'all' || row.getAttribute('data-status-kind') === st;
+        row.classList.toggle('is-hidden', !(matchQ && matchSt));
+      });
+    }
+    if (httpsSearch) httpsSearch.addEventListener('input', filterHttpsRoutes);
+    if (httpsStatus) httpsStatus.addEventListener('change', filterHttpsRoutes);
   }
 })();

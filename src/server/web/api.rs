@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use ipnet::IpNet;
@@ -13,19 +13,19 @@ use std::time::Duration;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::common::canonicalize_ip;
 use crate::config::PortPolicy;
 use crate::proto::{Proto, ProxyProtocol};
 use crate::server::control::ClientAuthRecord;
 use crate::server::forward::{ForwardInput, ManageError};
+use crate::server::https_proxy::HttpsRouteInput;
 use crate::server::store::StoreError;
 use crate::server::web::AppState;
 use crate::server::web::auth::{
-    authenticate_api, build_session_cookie, hash_password, verify_password,
+    authenticate_api, build_session_cookie, extract_client_ip, hash_password, verify_password,
 };
 use crate::server::web::views::{
-    PortSettingsDto, compute_dashboard_snapshot, compute_rule_status, effective_port_policy,
-    effective_port_specs, render_client_toml,
+    PortSettingsDto, compute_dashboard_snapshot, compute_https_route_status, compute_rule_status,
+    effective_port_policy, effective_port_specs, render_client_toml, runtime_reserved_ports,
 };
 
 const SESSION_COOKIE_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
@@ -39,9 +39,15 @@ pub struct LoginReq {
 pub async fn api_login(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Response {
-    let ip = canonicalize_ip(addr.ip());
+    let ip = extract_client_ip(
+        addr.ip(),
+        &headers,
+        st.config.web.behind_tls_proxy,
+        &st.config.web.trusted_proxies,
+    );
     if !st.login_limiter.check_allowed(ip) {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -301,6 +307,7 @@ pub async fn api_delete_client(
         Err(e) => return e.into_response(),
     };
     st.forward_manager.unbind_client_forwards(&id).await;
+    st.https_proxy.remove_client_routes(&id).await;
     if let Err(e) = st.store.delete_client(id.clone(), session.username).await {
         return map_store_err(e);
     }
@@ -540,6 +547,185 @@ pub async fn api_delete_forward(
     }
 }
 
+// ============================================================================
+// HTTPS Reverse Proxy Routes API
+// ============================================================================
+
+#[derive(Serialize)]
+struct HttpsRouteApiDto {
+    id: String,
+    client_id: String,
+    name: String,
+    hostname: String,
+    target_host: String,
+    target_port: u16,
+    allow_cidrs: Vec<IpNet>,
+    preserve_host: bool,
+    max_conns: u32,
+    enabled: bool,
+    status: String,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
+#[derive(Deserialize)]
+pub struct HttpsRouteReq {
+    client_id: String,
+    #[serde(default)]
+    name: String,
+    hostname: String,
+    target_host: String,
+    target_port: u16,
+    #[serde(default)]
+    allow_cidrs: Vec<IpNet>,
+    #[serde(default = "default_true")]
+    preserve_host: bool,
+    max_conns: Option<u32>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+impl From<HttpsRouteReq> for HttpsRouteInput {
+    fn from(r: HttpsRouteReq) -> Self {
+        Self {
+            client_id: r.client_id,
+            name: r.name,
+            hostname: r.hostname,
+            target_host: r.target_host,
+            target_port: r.target_port,
+            allow_cidrs: r.allow_cidrs,
+            preserve_host: r.preserve_host,
+            max_conns: r.max_conns,
+            enabled: r.enabled,
+        }
+    }
+}
+
+pub async fn api_list_https_routes(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = authenticate_api(&st, &headers, false) {
+        return e.into_response();
+    }
+    let rows = match st.store.list_https_routes().await {
+        Ok(r) => r,
+        Err(e) => return map_store_err(e),
+    };
+    let out: Vec<HttpsRouteApiDto> = rows
+        .into_iter()
+        .map(|r| {
+            let status = compute_https_route_status(&st, &r.id, &r.client_id, r.enabled);
+            let (rx_bytes, tx_bytes) = st.stats.rule(&r.id).bytes.snapshot();
+            HttpsRouteApiDto {
+                id: r.id,
+                client_id: r.client_id,
+                name: r.name,
+                hostname: r.hostname,
+                target_host: r.target_host,
+                target_port: r.target_port,
+                allow_cidrs: r.allow_cidrs,
+                preserve_host: r.preserve_host,
+                max_conns: r.max_conns,
+                enabled: r.enabled,
+                status,
+                rx_bytes,
+                tx_bytes,
+            }
+        })
+        .collect();
+    Json(out).into_response()
+}
+
+pub async fn api_create_https_route(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<HttpsRouteReq>,
+) -> Response {
+    let session = match authenticate_api(&st, &headers, true) {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    match st
+        .https_proxy
+        .add_route_live(&st.store, req.into(), &session.username)
+        .await
+    {
+        Ok(row) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": row.id, "hostname": row.hostname })),
+        )
+            .into_response(),
+        Err(e) => map_manage_err(e),
+    }
+}
+
+pub async fn api_update_https_route(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<HttpsRouteReq>,
+) -> Response {
+    let session = match authenticate_api(&st, &headers, true) {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    match st
+        .https_proxy
+        .update_route_live(&st.store, &id, req.into(), &session.username)
+        .await
+    {
+        Ok(row) => Json(serde_json::json!({
+            "id": row.id,
+            "hostname": row.hostname,
+            "enabled": row.enabled,
+        }))
+        .into_response(),
+        Err(e) => map_manage_err(e),
+    }
+}
+
+pub async fn api_toggle_https_route(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleReq>,
+) -> Response {
+    let session = match authenticate_api(&st, &headers, true) {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    match st
+        .https_proxy
+        .toggle_route_live(&st.store, &id, req.enabled, &session.username)
+        .await
+    {
+        Ok(row) => {
+            Json(serde_json::json!({ "id": row.id, "enabled": row.enabled })).into_response()
+        }
+        Err(e) => map_manage_err(e),
+    }
+}
+
+pub async fn api_delete_https_route(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let session = match authenticate_api(&st, &headers, true) {
+        Ok(s) => s,
+        Err(e) => return e.into_response(),
+    };
+    match st
+        .https_proxy
+        .delete_route_live(&st.store, &id, &session.username)
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => map_manage_err(e),
+    }
+}
+
 pub async fn api_audit(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = authenticate_api(&st, &headers, false) {
         return e.into_response();
@@ -567,11 +753,7 @@ pub async fn api_update_settings(
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
-    if let Err(e) = PortPolicy::from_specs(
-        &req.allow,
-        &req.deny,
-        [st.control_addr.port(), st.config.web.bind.port()],
-    ) {
+    if let Err(e) = PortPolicy::from_specs(&req.allow, &req.deny, runtime_reserved_ports(&st)) {
         return json_error(StatusCode::BAD_REQUEST, e.to_string());
     }
     let json = serde_json::to_string(&req).unwrap_or_else(|_| "{}".into());
@@ -614,9 +796,14 @@ pub async fn api_events(State(st): State<Arc<AppState>>, headers: HeaderMap) -> 
             });
 
     let merged = tokio_stream::StreamExt::merge(event_stream, tick_stream);
-    Sse::new(merged)
+    let mut resp = Sse::new(merged)
         .keep_alive(KeepAlive::default())
-        .into_response()
+        .into_response();
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 fn json_error(code: StatusCode, msg: impl Into<String>) -> Response {

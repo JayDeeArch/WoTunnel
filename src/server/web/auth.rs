@@ -4,11 +4,14 @@ use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Redirect;
 use dashmap::DashMap;
+use ipnet::IpNet;
 use rand::RngCore;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
+use crate::common::canonicalize_ip;
+use crate::common::cidr::net_contains;
 use crate::server::web::AppState;
 
 const MAX_SESSIONS: usize = 64;
@@ -216,6 +219,50 @@ pub fn check_csrf(headers: &HeaderMap, session: &AdminSession) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
+/// Resolve the real client IP for rate limiting when running behind a trusted
+/// HTTPS reverse proxy (e.g. Caddy or Nginx). Forwarded headers are strictly
+/// ignored unless `behind_tls_proxy` is enabled AND `peer_ip` matches a trusted
+/// proxy CIDR (defaulting to loopback if `trusted_proxies` is empty).
+pub fn extract_client_ip(
+    peer_ip: IpAddr,
+    headers: &HeaderMap,
+    behind_tls_proxy: bool,
+    trusted_proxies: &[IpNet],
+) -> IpAddr {
+    let peer = canonicalize_ip(peer_ip);
+    if !behind_tls_proxy || !is_trusted_proxy(peer, trusted_proxies) {
+        return peer;
+    }
+
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        // Walk right-to-left and pick the first hop that is not itself a trusted proxy
+        // so clients cannot spoof earlier entries in X-Forwarded-For.
+        for raw_hop in xff.rsplit(',') {
+            if let Ok(parsed) = raw_hop.trim().parse::<IpAddr>() {
+                let candidate = canonicalize_ip(parsed);
+                if !is_trusted_proxy(candidate, trusted_proxies) {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Ok(parsed) = real_ip.trim().parse::<IpAddr>()
+    {
+        return canonicalize_ip(parsed);
+    }
+
+    peer
+}
+
+fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpNet]) -> bool {
+    if trusted_proxies.is_empty() {
+        return ip.is_loopback();
+    }
+    trusted_proxies.iter().any(|net| net_contains(net, ip))
+}
+
 pub fn authenticate_page(st: &AppState, headers: &HeaderMap) -> Result<AdminSession, Redirect> {
     let sid = extract_cookie(headers, SESSION_COOKIE_NAME).ok_or_else(|| Redirect::to("/login"))?;
     st.sessions
@@ -313,5 +360,34 @@ mod tests {
 
         let tls = build_session_cookie("abc", 60, true);
         assert!(tls.contains("; Secure"));
+    }
+
+    #[test]
+    fn extract_client_ip_respects_trusted_proxies_and_blocks_spoofing() {
+        let trusted = vec!["127.0.0.0/8".parse().unwrap()];
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let untrusted_peer: IpAddr = "198.51.100.22".parse().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.55, 127.0.0.1"),
+        );
+
+        // Disabled -> always peer IP
+        assert_eq!(
+            extract_client_ip(loopback, &headers, false, &trusted),
+            loopback
+        );
+        // Untrusted direct peer -> ignore spoofed XFF
+        assert_eq!(
+            extract_client_ip(untrusted_peer, &headers, true, &trusted),
+            untrusted_peer
+        );
+        // Trusted proxy -> rightmost non-trusted hop (203.0.113.55, not spoofed 1.2.3.4)
+        assert_eq!(
+            extract_client_ip(loopback, &headers, true, &trusted),
+            "203.0.113.55".parse::<IpAddr>().unwrap()
+        );
     }
 }

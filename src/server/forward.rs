@@ -251,8 +251,7 @@ impl ForwardManager {
                 .insert(inserted.id.clone(), RuleRuntimeState::Disabled);
         }
 
-        let all_rows = store.list_forwards().await?;
-        self.sync_registry_rules_from_rows(&all_rows);
+        crate::server::sync_all_client_rules(&self.registry, store).await;
         if inserted.enabled {
             self.registry
                 .push_rule_added(&inserted.client_id, inserted.to_wire_rule())
@@ -330,8 +329,7 @@ impl ForwardManager {
                 .insert(updated.id.clone(), RuleRuntimeState::Disabled);
         }
 
-        let all_rows = store.list_forwards().await?;
-        self.sync_registry_rules_from_rows(&all_rows);
+        crate::server::sync_all_client_rules(&self.registry, store).await;
 
         if old.client_id != updated.client_id {
             if old.enabled {
@@ -458,8 +456,7 @@ impl ForwardManager {
             .delete_forward(id.to_owned(), actor.to_owned())
             .await?;
 
-        let all_rows = store.list_forwards().await?;
-        self.sync_registry_rules_from_rows(&all_rows);
+        crate::server::sync_all_client_rules(&self.registry, store).await;
         if old.enabled {
             self.registry
                 .push_rule_removed(&old.client_id, &old.id)

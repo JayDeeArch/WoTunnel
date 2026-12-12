@@ -231,10 +231,12 @@ pub struct ServerConfig {
     pub server: ServerCoreConfig,
     pub tls: TlsConfig,
     pub web: WebConfig,
+    pub https_proxy: HttpsProxyConfig,
     pub ports: PortsConfig,
     pub limits: LimitsConfig,
     pub clients: Vec<StaticClientConfig>,
     pub forwards: Vec<StaticForwardConfig>,
+    pub https_routes: Vec<StaticHttpsRouteConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -282,6 +284,7 @@ impl Default for TlsConfig {
 pub struct WebConfig {
     pub bind: SocketAddr,
     pub behind_tls_proxy: bool,
+    pub trusted_proxies: Vec<IpNet>,
 }
 
 impl Default for WebConfig {
@@ -289,6 +292,31 @@ impl Default for WebConfig {
         Self {
             bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7001)),
             behind_tls_proxy: false,
+            trusted_proxies: vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct HttpsProxyConfig {
+    pub enabled: bool,
+    pub https_bind: SocketAddr,
+    pub http_bind: Option<SocketAddr>,
+    pub tls: TlsConfig,
+    pub self_signed_hosts: Vec<String>,
+    pub max_conns_per_route_default: u32,
+}
+
+impl Default for HttpsProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            https_bind: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 443)),
+            http_bind: Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 80))),
+            tls: TlsConfig::default(),
+            self_signed_hosts: vec!["localhost".into()],
+            max_conns_per_route_default: 1024,
         }
     }
 }
@@ -366,6 +394,25 @@ pub struct StaticForwardConfig {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StaticHttpsRouteConfig {
+    pub id: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub name: String,
+    pub hostname: String,
+    pub target_host: String,
+    pub target_port: u16,
+    #[serde(default)]
+    pub allow_cidrs: Vec<IpNet>,
+    #[serde(default = "default_true")]
+    pub preserve_host: bool,
+    #[serde(default)]
+    pub max_conns: Option<u32>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 impl StaticForwardConfig {
     pub fn to_wire_rule(
         &self,
@@ -392,6 +439,45 @@ fn default_bind_ip() -> IpAddr {
     IpAddr::V4(Ipv4Addr::UNSPECIFIED)
 }
 
+/// Normalize and validate an HTTPS reverse proxy hostname (exact host such as
+/// `app.example.com` or single-label wildcard such as `*.example.com`).
+pub fn normalize_and_validate_hostname(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("hostname must be 1..=253 characters".into());
+    }
+
+    let (is_wildcard, base) = match trimmed.strip_prefix("*.") {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.as_str()),
+    };
+
+    let labels: Vec<&str> = base.split('.').collect();
+    if is_wildcard && labels.len() < 2 {
+        return Err("wildcard hostname must include a parent domain (e.g. '*.example.com')".into());
+    }
+
+    for label in labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!("invalid DNS label in hostname '{raw}'"));
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return Err(format!(
+                "hostname label '{label}' cannot start or end with '-'"
+            ));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return Err(format!("hostname '{raw}' contains invalid characters"));
+        }
+    }
+
+    Ok(trimmed)
+}
+
 impl ServerConfig {
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
         let mut cfg = match path {
@@ -412,6 +498,22 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("PORTLINK_DATA_DIR") {
             self.server.data_dir = PathBuf::from(v);
         }
+        if let Ok(v) = std::env::var("PORTLINK_WEB_BIND") {
+            self.web.bind = v
+                .parse()
+                .map_err(|e| ConfigError::Validation(format!("PORTLINK_WEB_BIND: {e}")))?;
+        }
+        if let Ok(v) = std::env::var("PORTLINK_BEHIND_TLS_PROXY") {
+            self.web.behind_tls_proxy = match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" => false,
+                _ => {
+                    return Err(ConfigError::Validation(format!(
+                        "PORTLINK_BEHIND_TLS_PROXY must be boolean, got '{v}'"
+                    )));
+                }
+            };
+        }
         if let Some(threads) = parse_env_usize("PORTLINK_WORKER_THREADS")? {
             self.server.worker_threads = threads;
         }
@@ -421,12 +523,19 @@ impl ServerConfig {
         Ok(())
     }
 
+    pub fn reserved_ports(&self) -> Vec<u16> {
+        let mut ports = vec![self.server.control_bind.port(), self.web.bind.port()];
+        if self.https_proxy.enabled {
+            ports.push(self.https_proxy.https_bind.port());
+            if let Some(http_bind) = self.https_proxy.http_bind {
+                ports.push(http_bind.port());
+            }
+        }
+        ports
+    }
+
     pub fn port_policy(&self) -> Result<PortPolicy, ConfigError> {
-        PortPolicy::from_specs(
-            &self.ports.allow,
-            &self.ports.deny,
-            [self.server.control_bind.port(), self.web.bind.port()],
-        )
+        PortPolicy::from_specs(&self.ports.allow, &self.ports.deny, self.reserved_ports())
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -435,6 +544,15 @@ impl ServerConfig {
         {
             return Err(ConfigError::Validation(
                 "tls.cert_path and tls.key_path are required when tls.mode = 'files'".into(),
+            ));
+        }
+
+        if self.https_proxy.enabled
+            && self.https_proxy.tls.mode == TlsMode::Files
+            && (self.https_proxy.tls.cert_path.is_none() || self.https_proxy.tls.key_path.is_none())
+        {
+            return Err(ConfigError::Validation(
+                "https_proxy.tls.cert_path and https_proxy.tls.key_path are required when https_proxy.tls.mode = 'files'".into(),
             ));
         }
 
@@ -508,6 +626,40 @@ impl ServerConfig {
                     }
                 }
                 active_bindings.push((f.bind_addr, f.public_port, f.proto));
+            }
+        }
+
+        let mut route_hostnames = HashSet::new();
+        for r in &self.https_routes {
+            if r.id.is_empty() {
+                return Err(ConfigError::Validation(
+                    "https_route id cannot be empty".into(),
+                ));
+            }
+            if !rule_ids.insert(&r.id) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate rule/route id '{}'",
+                    r.id
+                )));
+            }
+            if !client_ids.contains(&r.client_id) {
+                return Err(ConfigError::Validation(format!(
+                    "https_route '{}' references unknown client '{}'",
+                    r.id, r.client_id
+                )));
+            }
+            let normalized = normalize_and_validate_hostname(&r.hostname)
+                .map_err(|e| ConfigError::Validation(format!("https_route '{}': {e}", r.id)))?;
+            if !route_hostnames.insert(normalized.clone()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate https_route hostname '{normalized}'"
+                )));
+            }
+            if r.target_port == 0 || r.target_host.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "https_route '{}' has invalid target {}:{}",
+                    r.id, r.target_host, r.target_port
+                )));
             }
         }
         Ok(())
@@ -773,5 +925,31 @@ mod tests {
             enabled: true,
         });
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn hostname_validation_handles_exact_wildcard_and_rejects_invalid() {
+        assert_eq!(
+            normalize_and_validate_hostname("App.Example.COM.").unwrap(),
+            "app.example.com"
+        );
+        assert_eq!(
+            normalize_and_validate_hostname("*.example.com").unwrap(),
+            "*.example.com"
+        );
+        assert!(normalize_and_validate_hostname("").is_err());
+        assert!(normalize_and_validate_hostname("*.com").is_err());
+        assert!(normalize_and_validate_hostname("-bad.example.com").is_err());
+        assert!(normalize_and_validate_hostname("bad:443").is_err());
+        assert!(normalize_and_validate_hostname("bad/path").is_err());
+    }
+
+    #[test]
+    fn https_proxy_reserves_ports_when_enabled() {
+        let mut cfg = ServerConfig::default();
+        assert!(cfg.port_policy().unwrap().is_allowed(443));
+        cfg.https_proxy.enabled = true;
+        assert!(!cfg.port_policy().unwrap().is_allowed(443));
+        assert!(!cfg.port_policy().unwrap().is_allowed(80));
     }
 }

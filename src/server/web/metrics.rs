@@ -144,6 +144,51 @@ pub async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         );
     }
 
+    let https_routes = st.store.list_https_routes().await.unwrap_or_default();
+    if !https_routes.is_empty() {
+        let _ = writeln!(out, "# TYPE portlink_https_route_active_connections gauge");
+        let _ = writeln!(out, "# TYPE portlink_https_route_connections_total counter");
+        let _ = writeln!(out, "# TYPE portlink_https_route_bytes_total counter");
+        for r in &https_routes {
+            let rs = st.stats.rule(&r.id);
+            let active = rs.active_conns.load(Ordering::Relaxed);
+            let (rx, tx) = rs.bytes.snapshot();
+            let _ = writeln!(
+                out,
+                "portlink_https_route_active_connections{{route_id=\"{}\"}} {active}",
+                r.id
+            );
+            let _ = writeln!(
+                out,
+                "portlink_https_route_connections_total{{route_id=\"{}\",status=\"ok\"}} {}",
+                r.id,
+                rs.total_conns_ok.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "portlink_https_route_connections_total{{route_id=\"{}\",status=\"offline\"}} {}",
+                r.id,
+                rs.total_conns_offline.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "portlink_https_route_connections_total{{route_id=\"{}\",status=\"acl_denied\"}} {}",
+                r.id,
+                rs.total_conns_acl_denied.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "portlink_https_route_bytes_total{{route_id=\"{}\",dir=\"rx\"}} {rx}",
+                r.id
+            );
+            let _ = writeln!(
+                out,
+                "portlink_https_route_bytes_total{{route_id=\"{}\",dir=\"tx\"}} {tx}",
+                r.id
+            );
+        }
+    }
+
     (
         [(
             header::CONTENT_TYPE,

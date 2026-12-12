@@ -14,8 +14,22 @@ mode = "self_signed"        # "self_signed" or "files"
 # key_path = "/etc/portlink/key.pem"
 
 [web]
-bind = "127.0.0.1:7001"     # Keep on loopback or place behind an HTTPS reverse proxy
-behind_tls_proxy = false    # Set true when served over HTTPS via a reverse proxy
+bind = "127.0.0.1:7001"     # Keep on loopback or place behind Caddy/Nginx (see deploy/)
+behind_tls_proxy = false    # Set true behind HTTPS reverse proxy (enables Secure cookies, HSTS, XFF)
+trusted_proxies = ["127.0.0.0/8", "::1/128"]
+
+# Built-in HTTPS reverse proxy for tunneled HTTP/WebSocket services (optional)
+[https_proxy]
+enabled = false
+https_bind = "0.0.0.0:443"
+http_bind = "0.0.0.0:80"    # Optional HTTP -> HTTPS 308 redirect listener (omit to disable)
+self_signed_hosts = ["localhost"]
+max_conns_per_route_default = 1024
+
+[https_proxy.tls]
+mode = "self_signed"        # Use "files" with Let's Encrypt / wildcard PEM certs in production
+# cert_path = "/etc/letsencrypt/live/example.com/fullchain.pem"
+# key_path = "/etc/letsencrypt/live/example.com/privkey.pem"
 
 [ports]
 allow = ["1024-65535", "80", "443"]
@@ -27,3 +41,15 @@ max_udp_flows_per_rule = 4096
 max_mux_streams_per_client = 8192
 max_preauth_conns = 128
 dial_timeout_secs = 8
+
+# Optional static HTTPS routes (can also be managed live under HTTPS Proxy in the Web UI):
+# [[https_routes]]
+# id = "route_app"
+# client_id = "home1"
+# name = "My Web App"
+# hostname = "app.example.com"     # Or wildcard: "*.example.com"
+# target_host = "127.0.0.1"
+# target_port = 3000
+# allow_cidrs = []
+# preserve_host = true
+# enabled = true

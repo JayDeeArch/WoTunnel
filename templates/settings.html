@@ -67,4 +67,34 @@
     </form>
   </div>
 </div>
+
+<div class="card">
+  <div class="card-head">
+    <div>
+      <h2 class="card-title">Web UI Reverse Proxy Mode</h2>
+      <p class="card-desc">Configured via <code>[web]</code> in <code>server.toml</code> or <code>PORTLINK_BEHIND_TLS_PROXY</code></p>
+    </div>
+    {% if behind_tls_proxy %}
+      <span class="badge b-ok"><span class="dot"></span>HTTPS Proxy Hardening Active</span>
+    {% else %}
+      <span class="badge b-muted"><span class="dot"></span>Direct / Loopback Mode</span>
+    {% endif %}
+  </div>
+  <div class="kv-list">
+    <div class="kv-row">
+      <span class="kv-key">Secure Cookies &amp; HSTS</span>
+      <div class="kv-val">
+        {% if behind_tls_proxy %}
+          <span class="badge b-ok">Enabled (<code>Secure</code> cookies + <code>Strict-Transport-Security</code>)</span>
+        {% else %}
+          <span class="badge b-muted">Disabled (use SSH tunnel or set <code>behind_tls_proxy = true</code> behind Caddy/Nginx)</span>
+        {% endif %}
+      </div>
+    </div>
+    <div class="kv-row">
+      <span class="kv-key">Trusted Proxy CIDRs</span>
+      <div class="kv-val"><code>{{ trusted_proxies }}</code></div>
+    </div>
+  </div>
+</div>
 {% endblock %}

@@ -34,6 +34,7 @@
     </div>
     <div class="kpi-value" id="stat-forwards">{{ forwards_active }} / {{ forwards_total }}</div>
     <progress id="stat-forwards-meter" class="meter" value="{{ forwards_active }}" max="{% if forwards_total > 0 %}{{ forwards_total }}{% else %}1{% endif %}"></progress>
+    <div class="kpi-sub" id="stat-https-sub">{{ https_routes_active }} / {{ https_routes_total }} HTTPS routes</div>
   </div>
 
   <div class="card kpi-card">
@@ -86,6 +87,15 @@
         <button type="button" class="secondary sm" data-copy-target="ctrl-addr-val" data-copy-label="Control address copied">Copy</button>
       </div>
     </div>
+    {% if !https_proxy_addr.is_empty() %}
+    <div class="kv-row">
+      <span class="kv-key">HTTPS Reverse Proxy</span>
+      <div class="kv-val">
+        <code id="https-addr-val">https://{{ https_proxy_addr }}</code>
+        <button type="button" class="secondary sm" data-copy-target="https-addr-val" data-copy-label="HTTPS proxy address copied">Copy</button>
+      </div>
+    </div>
+    {% endif %}
     <div class="kv-row">
       <span class="kv-key">TLS SPKI Fingerprint</span>
       <div class="kv-val">

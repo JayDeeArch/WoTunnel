@@ -6,7 +6,10 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::common::unix_timestamp_secs;
-use crate::config::{StaticClientConfig, StaticForwardConfig, generate_client_token, hash_token};
+use crate::config::{
+    StaticClientConfig, StaticForwardConfig, StaticHttpsRouteConfig, generate_client_token,
+    hash_token, normalize_and_validate_hostname,
+};
 use crate::proto::{DEFAULT_UDP_IDLE_SECS, Proto, ProxyProtocol, Rule};
 
 #[derive(Debug, Clone)]
@@ -49,6 +52,35 @@ impl ForwardRow {
             target_port: self.target_port,
             proxy_protocol: self.proxy_protocol,
             udp_idle_secs: self.udp_idle_secs,
+            max_conns: self.max_conns,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpsRouteRow {
+    pub id: String,
+    pub client_id: String,
+    pub name: String,
+    pub hostname: String,
+    pub target_host: String,
+    pub target_port: u16,
+    pub allow_cidrs: Vec<IpNet>,
+    pub preserve_host: bool,
+    pub max_conns: u32,
+    pub enabled: bool,
+    pub created_at: i64,
+}
+
+impl HttpsRouteRow {
+    pub fn to_wire_rule(&self) -> Rule {
+        Rule {
+            id: self.id.clone(),
+            proto: Proto::Tcp,
+            target_host: self.target_host.clone(),
+            target_port: self.target_port,
+            proxy_protocol: ProxyProtocol::Off,
+            udp_idle_secs: DEFAULT_UDP_IDLE_SECS,
             max_conns: self.max_conns,
         }
     }
@@ -562,6 +594,192 @@ impl Store {
     }
 
     // ------------------------------------------------------------------------
+    // HTTPS Reverse Proxy Routes
+    // ------------------------------------------------------------------------
+
+    pub async fn seed_static_https_routes(
+        &self,
+        routes: &[StaticHttpsRouteConfig],
+        default_max_conns: u32,
+    ) -> Result<(), StoreError> {
+        let routes = routes.to_vec();
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let now = unix_timestamp_secs();
+            for r in &routes {
+                let hostname =
+                    normalize_and_validate_hostname(&r.hostname).map_err(StoreError::Conflict)?;
+                let cidrs = serde_json::to_string(&r.allow_cidrs).unwrap_or_else(|_| "[]".into());
+                let max_conns = r.max_conns.unwrap_or(default_max_conns).max(1);
+                tx.execute(
+                    "INSERT INTO https_routes (
+                        id, client_id, name, hostname, target_host, target_port,
+                        allow_cidrs, preserve_host, max_conns, enabled, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ON CONFLICT(id) DO NOTHING",
+                    params![
+                        r.id,
+                        r.client_id,
+                        if r.name.is_empty() { &r.id } else { &r.name },
+                        hostname,
+                        r.target_host,
+                        i64::from(r.target_port),
+                        cidrs,
+                        i32::from(r.preserve_host),
+                        i64::from(max_conns),
+                        i32::from(r.enabled),
+                        now,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_https_routes(&self) -> Result<Vec<HttpsRouteRow>, StoreError> {
+        self.exec(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, client_id, name, hostname, target_host, target_port,
+                        allow_cidrs, preserve_host, max_conns, enabled, created_at
+                 FROM https_routes ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_https_route_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_https_route(&self, id: &str) -> Result<Option<HttpsRouteRow>, StoreError> {
+        let id = id.to_owned();
+        self.exec(move |conn| {
+            conn.query_row(
+                "SELECT id, client_id, name, hostname, target_host, target_port,
+                        allow_cidrs, preserve_host, max_conns, enabled, created_at
+                 FROM https_routes WHERE id = ?1",
+                params![id],
+                map_https_route_row,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    pub async fn insert_https_route(
+        &self,
+        row: HttpsRouteRow,
+        actor: String,
+    ) -> Result<HttpsRouteRow, StoreError> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let cidrs = serde_json::to_string(&row.allow_cidrs).unwrap_or_else(|_| "[]".into());
+            let res = tx.execute(
+                "INSERT INTO https_routes (
+                    id, client_id, name, hostname, target_host, target_port,
+                    allow_cidrs, preserve_host, max_conns, enabled, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    row.id,
+                    row.client_id,
+                    row.name,
+                    row.hostname,
+                    row.target_host,
+                    i64::from(row.target_port),
+                    cidrs,
+                    i32::from(row.preserve_host),
+                    i64::from(row.max_conns),
+                    i32::from(row.enabled),
+                    row.created_at,
+                ],
+            );
+            map_unique_conflict(res, "hostname", &row.hostname)?;
+            append_audit_tx(
+                &tx,
+                &actor,
+                "https_route.create",
+                Some(&row.id),
+                &serde_json::json!({
+                    "name": row.name,
+                    "client_id": row.client_id,
+                    "hostname": row.hostname,
+                    "target": format!("{}:{}", row.target_host, row.target_port),
+                })
+                .to_string(),
+            )?;
+            tx.commit()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn update_https_route(
+        &self,
+        row: HttpsRouteRow,
+        actor: String,
+    ) -> Result<HttpsRouteRow, StoreError> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let cidrs = serde_json::to_string(&row.allow_cidrs).unwrap_or_else(|_| "[]".into());
+            let res = tx.execute(
+                "UPDATE https_routes SET
+                    client_id = ?1, name = ?2, hostname = ?3, target_host = ?4, target_port = ?5,
+                    allow_cidrs = ?6, preserve_host = ?7, max_conns = ?8, enabled = ?9
+                 WHERE id = ?10",
+                params![
+                    row.client_id,
+                    row.name,
+                    row.hostname,
+                    row.target_host,
+                    i64::from(row.target_port),
+                    cidrs,
+                    i32::from(row.preserve_host),
+                    i64::from(row.max_conns),
+                    i32::from(row.enabled),
+                    row.id,
+                ],
+            );
+            let changed = map_unique_conflict(res, "hostname", &row.hostname)?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("https route '{}'", row.id)));
+            }
+            append_audit_tx(
+                &tx,
+                &actor,
+                "https_route.update",
+                Some(&row.id),
+                &serde_json::json!({
+                    "name": row.name,
+                    "hostname": row.hostname,
+                    "target": format!("{}:{}", row.target_host, row.target_port),
+                    "enabled": row.enabled,
+                })
+                .to_string(),
+            )?;
+            tx.commit()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn delete_https_route(&self, id: String, actor: String) -> Result<(), StoreError> {
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let changed = tx.execute("DELETE FROM https_routes WHERE id = ?1", params![id])?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("https route '{id}'")));
+            }
+            append_audit_tx(&tx, &actor, "https_route.delete", Some(&id), "{}")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------------
     // Admin & audit & settings
     // ------------------------------------------------------------------------
 
@@ -717,18 +935,28 @@ fn init_sqlite(conn: &mut Connection) -> Result<(), StoreError> {
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;",
     )?;
-    conn.execute_batch(include_str!("../../migrations/0001_init.sql"))?;
+    apply_migration(conn, 1, include_str!("../../migrations/0001_init.sql"))?;
+    apply_migration(
+        conn,
+        2,
+        include_str!("../../migrations/0002_https_routes.sql"),
+    )?;
+    Ok(())
+}
+
+fn apply_migration(conn: &mut Connection, version: i64, sql: &str) -> Result<(), StoreError> {
+    conn.execute_batch(sql)?;
     let applied: Option<i64> = conn
         .query_row(
-            "SELECT version FROM schema_migrations WHERE version = 1",
-            [],
+            "SELECT version FROM schema_migrations WHERE version = ?1",
+            params![version],
             |r| r.get(0),
         )
         .optional()?;
     if applied.is_none() {
         conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-            params![unix_timestamp_secs()],
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![version, unix_timestamp_secs()],
         )?;
     }
     Ok(())
@@ -814,18 +1042,49 @@ fn map_forward_row(r: &rusqlite::Row<'_>) -> Result<ForwardRow, rusqlite::Error>
     })
 }
 
-fn map_client_name_conflict(
+fn map_https_route_row(r: &rusqlite::Row<'_>) -> Result<HttpsRouteRow, rusqlite::Error> {
+    let target_port_i: i64 = r.get(5)?;
+    let cidrs_s: String = r.get(6)?;
+    let preserve_i: i32 = r.get(7)?;
+    let max_conns_i: i64 = r.get(8)?;
+    let enabled_i: i32 = r.get(9)?;
+    let allow_cidrs: Vec<IpNet> = serde_json::from_str(&cidrs_s).unwrap_or_default();
+
+    Ok(HttpsRouteRow {
+        id: r.get(0)?,
+        client_id: r.get(1)?,
+        name: r.get(2)?,
+        hostname: r.get(3)?,
+        target_host: r.get(4)?,
+        target_port: target_port_i as u16,
+        allow_cidrs,
+        preserve_host: preserve_i != 0,
+        max_conns: max_conns_i as u32,
+        enabled: enabled_i != 0,
+        created_at: r.get(10)?,
+    })
+}
+
+fn map_unique_conflict(
     res: Result<usize, rusqlite::Error>,
-    name: &str,
-) -> Result<(), StoreError> {
+    label: &str,
+    value: &str,
+) -> Result<usize, StoreError> {
     if let Err(rusqlite::Error::SqliteFailure(err, _)) = &res
         && err.code == rusqlite::ErrorCode::ConstraintViolation
     {
         return Err(StoreError::Conflict(format!(
-            "client name '{name}' already exists"
+            "{label} '{value}' already exists"
         )));
     }
-    res?;
+    Ok(res?)
+}
+
+fn map_client_name_conflict(
+    res: Result<usize, rusqlite::Error>,
+    name: &str,
+) -> Result<(), StoreError> {
+    map_unique_conflict(res, "client name", name)?;
     Ok(())
 }
 
@@ -866,12 +1125,45 @@ mod tests {
             .unwrap();
         assert_eq!(store.list_forwards().await.unwrap().len(), 1);
 
+        let route = HttpsRouteRow {
+            id: format!("https_{}", ulid::Ulid::new()),
+            client_id: c.id.clone(),
+            name: "app".into(),
+            hostname: "app.example.com".into(),
+            target_host: "127.0.0.1".into(),
+            target_port: 3000,
+            allow_cidrs: vec![],
+            preserve_host: true,
+            max_conns: 512,
+            enabled: true,
+            created_at: unix_timestamp_secs(),
+        };
+        store
+            .insert_https_route(route.clone(), "admin".into())
+            .await
+            .unwrap();
+        assert_eq!(store.list_https_routes().await.unwrap().len(), 1);
+        assert!(
+            store
+                .insert_https_route(
+                    HttpsRouteRow {
+                        id: format!("https_{}", ulid::Ulid::new()),
+                        ..route
+                    },
+                    "admin".into()
+                )
+                .await
+                .is_err()
+        );
+
         let audit = store.list_audit(10).await.unwrap();
-        assert_eq!(audit.len(), 2);
-        assert_eq!(audit[0].action, "forward.create");
-        assert_eq!(audit[1].action, "client.create");
+        assert_eq!(audit.len(), 3);
+        assert_eq!(audit[0].action, "https_route.create");
+        assert_eq!(audit[1].action, "forward.create");
+        assert_eq!(audit[2].action, "client.create");
 
         store.delete_client(c.id, "admin".into()).await.unwrap();
         assert!(store.list_forwards().await.unwrap().is_empty());
+        assert!(store.list_https_routes().await.unwrap().is_empty());
     }
 }

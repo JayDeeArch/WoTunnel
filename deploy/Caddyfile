@@ -1,0 +1,22 @@
+# Caddy HTTPS reverse proxy for PortLink's management Web UI
+# Automatic Let's Encrypt TLS certificate provisioning & renewal.
+#
+# Usage:
+#   1. Replace `panel.example.com` with your domain (or set PORTLINK_DOMAIN in docker-compose.yml).
+#   2. Set `behind_tls_proxy = true` under `[web]` in server.toml.
+#   3. Run: caddy run --config deploy/Caddyfile
+
+{$PORTLINK_DOMAIN:panel.example.com} {
+  encode zstd gzip
+
+  # Stream live dashboard Server-Sent Events without buffering.
+  handle /api/v1/events {
+    reverse_proxy {$PORTLINK_UPSTREAM:127.0.0.1:7001} {
+      flush_interval -1
+    }
+  }
+
+  handle {
+    reverse_proxy {$PORTLINK_UPSTREAM:127.0.0.1:7001}
+  }
+}

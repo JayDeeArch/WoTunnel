@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::ServerConfig;
 use crate::server::control::SessionRegistry;
 use crate::server::forward::ForwardManager;
+use crate::server::https_proxy::HttpsProxyManager;
 use crate::server::stats::ServerStats;
 use crate::server::store::Store;
 use crate::server::web::auth::{LoginRateLimiter, SessionStore};
@@ -24,11 +25,14 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub registry: Arc<SessionRegistry>,
     pub forward_manager: Arc<ForwardManager>,
+    pub https_proxy: Arc<HttpsProxyManager>,
     pub stats: Arc<ServerStats>,
     pub sessions: Arc<SessionStore>,
     pub login_limiter: Arc<LoginRateLimiter>,
     pub spki_fingerprint: String,
     pub control_addr: SocketAddr,
+    pub https_proxy_addr: Option<SocketAddr>,
+    pub http_redirect_addr: Option<SocketAddr>,
     pub shutdown: CancellationToken,
     pub ready: Arc<AtomicBool>,
 }

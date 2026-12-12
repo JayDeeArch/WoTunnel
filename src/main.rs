@@ -140,7 +140,13 @@ fn main() -> anyhow::Result<()> {
                     let server =
                         portlink::server::RunningServer::start(cfg.clone(), shutdown.clone())
                             .await?;
-                    println!("Web UI:                 http://{}", server.web_addr);
+                    println!("Web UI:                  http://{}", server.web_addr);
+                    if let Some(https_addr) = server.https_proxy_addr {
+                        println!("HTTPS reverse proxy:     https://{https_addr}");
+                    }
+                    if let Some(http_addr) = server.http_redirect_addr {
+                        println!("HTTP -> HTTPS redirect:  http://{http_addr}");
+                    }
                     println!("Server SPKI fingerprint: {}", server.spki_fingerprint);
                     if let Some(pw) = &server.generated_admin_password {
                         println!("Initial admin login:    username=admin  password={pw}");

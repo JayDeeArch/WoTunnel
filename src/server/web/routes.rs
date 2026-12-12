@@ -1,5 +1,5 @@
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, Request, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -19,6 +19,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(pages::page_dashboard))
         .route("/clients", get(pages::page_clients))
         .route("/forwards", get(pages::page_forwards))
+        .route("/https", get(pages::page_https))
         .route("/audit", get(pages::page_audit))
         .route("/settings", get(pages::page_settings))
         .route("/api/v1/auth/login", post(api::api_login))
@@ -49,6 +50,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/forwards/{id}/toggle",
             post(api::api_toggle_forward),
         )
+        .route(
+            "/api/v1/https-routes",
+            get(api::api_list_https_routes).post(api::api_create_https_route),
+        )
+        .route(
+            "/api/v1/https-routes/{id}",
+            patch(api::api_update_https_route).delete(api::api_delete_https_route),
+        )
+        .route(
+            "/api/v1/https-routes/{id}/toggle",
+            post(api::api_toggle_https_route),
+        )
         .route("/api/v1/audit", get(api::api_audit))
         .route(
             "/api/v1/settings",
@@ -56,11 +69,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/events", get(api::api_events))
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers,
+        ))
         .with_state(state)
 }
 
-async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Response {
+async fn security_headers(
+    State(st): State<Arc<AppState>>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -79,5 +99,11 @@ async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Res
         ),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if st.config.web.behind_tls_proxy {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     response
 }

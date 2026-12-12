@@ -254,6 +254,57 @@ pub fn load_or_generate_server_tls(
 }
 
 #[cfg(feature = "server")]
+pub fn load_or_generate_https_proxy_tls(
+    https_cfg: &crate::config::HttpsProxyConfig,
+    data_dir: &Path,
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    let (certs, key) =
+        match https_cfg.tls.mode {
+            TlsMode::Files => {
+                let cert_path = https_cfg.tls.cert_path.as_ref().ok_or_else(|| {
+                    TransportError::Tls("missing https_proxy.tls.cert_path".into())
+                })?;
+                let key_path = https_cfg.tls.key_path.as_ref().ok_or_else(|| {
+                    TransportError::Tls("missing https_proxy.tls.key_path".into())
+                })?;
+                load_pem_pair(cert_path, key_path)?
+            }
+            TlsMode::SelfSigned => {
+                std::fs::create_dir_all(data_dir)?;
+                let cert_path = data_dir.join("https_cert.pem");
+                let key_path = data_dir.join("https_key.pem");
+                if cert_path.exists() && key_path.exists() {
+                    load_pem_pair(&cert_path, &key_path)?
+                } else {
+                    let mut sans: Vec<String> = https_cfg
+                        .self_signed_hosts
+                        .iter()
+                        .map(|h| h.trim().to_owned())
+                        .filter(|h| !h.is_empty())
+                        .collect();
+                    if !sans.iter().any(|h| h == "localhost") {
+                        sans.push("localhost".to_owned());
+                    }
+                    if !sans.iter().any(|h| h == "127.0.0.1") {
+                        sans.push("127.0.0.1".to_owned());
+                    }
+                    generate_and_save_self_signed_with_sans(&cert_path, &key_path, sans)?
+                }
+            }
+        };
+
+    let provider = crypto_provider();
+    let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TransportError::Tls(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| TransportError::Tls(e.to_string()))?;
+    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(server_cfg))
+}
+
+#[cfg(feature = "server")]
 fn load_pem_pair(
     cert_path: &Path,
     key_path: &Path,
@@ -274,9 +325,21 @@ fn generate_and_save_self_signed(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TransportError> {
-    let certified =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-            .map_err(|e| TransportError::Tls(format!("rcgen error: {e}")))?;
+    generate_and_save_self_signed_with_sans(
+        cert_path,
+        key_path,
+        vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
+    )
+}
+
+#[cfg(feature = "server")]
+fn generate_and_save_self_signed_with_sans(
+    cert_path: &Path,
+    key_path: &Path,
+    sans: Vec<String>,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TransportError> {
+    let certified = rcgen::generate_simple_self_signed(sans)
+        .map_err(|e| TransportError::Tls(format!("rcgen error: {e}")))?;
 
     let cert_pem = certified.cert.pem();
     let key_pem = certified.key_pair.serialize_pem();
