@@ -219,6 +219,7 @@
         dlg.removeEventListener('close', onClose);
         resolve(dlg.returnValue === 'confirm');
       };
+      dlg.returnValue = '';
       dlg.addEventListener('close', onClose);
       dlg.showModal();
     });
@@ -433,7 +434,9 @@
     const h = 236;
     const svg = svgEl('svg', { class: 'topo-svg', viewBox: `0 0 ${w} ${h}` });
 
-    const clients = (snap.clients || []).slice(0, 4);
+    const allClients = snap.clients || [];
+    const overflow = allClients.length > 4 ? allClients.length - 3 : 0;
+    const clients = overflow > 0 ? allClients.slice(0, 3) : allClients;
     const forwards = snap.forwards || [];
     const httpsRoutes = snap.https_routes || [];
 
@@ -494,10 +497,10 @@
       svg.appendChild(svgEl('text', { class: 'topo-title', x: nodeX + 14, y: emptyY + 23 }, ['Awaiting Client Node']));
       svg.appendChild(svgEl('text', { class: 'topo-sub', x: nodeX + 14, y: emptyY + 39 }, ['Register on /clients']));
     } else {
-      const count = clients.length;
-      const boxH = count <= 2 ? 54 : 44;
-      const gap = count <= 2 ? 18 : 10;
-      const totalH = count * boxH + (count - 1) * gap;
+      const slotCount = clients.length + (overflow > 0 ? 1 : 0);
+      const boxH = slotCount <= 2 ? 54 : 44;
+      const gap = slotCount <= 2 ? 18 : 10;
+      const totalH = slotCount * boxH + (slotCount - 1) * gap;
       const startY = (h - totalH) / 2;
 
       clients.forEach((c, idx) => {
@@ -545,6 +548,40 @@
         );
         svg.appendChild(g);
       });
+
+      if (overflow > 0) {
+        const cy = startY + clients.length * (boxH + gap);
+        const midY = cy + boxH / 2;
+        const hiddenOnline = allClients.slice(3).filter((c) => c.online).length;
+        svg.appendChild(
+          svgEl('path', {
+            class: 'topo-link',
+            d: `M ${coreX + 146} ${h / 2} C ${coreX + 190} ${h / 2}, ${nodeX - 42} ${midY}, ${nodeX} ${midY}`,
+          })
+        );
+        const moreG = svgEl('g');
+        moreG.appendChild(
+          svgEl('rect', {
+            class: 'topo-node-box',
+            x: nodeX,
+            y: cy,
+            width: nodeW,
+            height: boxH,
+            rx: 9,
+          })
+        );
+        moreG.appendChild(
+          svgEl('text', { class: 'topo-title', x: nodeX + 12, y: cy + 18 }, [
+            `+${overflow} more node${overflow === 1 ? '' : 's'}`,
+          ])
+        );
+        moreG.appendChild(
+          svgEl('text', { class: 'topo-sub', x: nodeX + 12, y: cy + 34 }, [
+            `${hiddenOnline} online · view on /clients`,
+          ])
+        );
+        svg.appendChild(moreG);
+      }
     }
 
     stage.replaceChildren(svg);
@@ -851,7 +888,22 @@
     applyClientFilters();
   }
 
+  function syncClientSelect(selectId, clients) {
+    const sel = document.getElementById(selectId);
+    if (!sel) return;
+    const prev = sel.value;
+    sel.replaceChildren(
+      ...(clients || []).map((c) =>
+        el('option', { value: c.id, text: `${c.name} (${c.id})` })
+      )
+    );
+    if (prev && (clients || []).some((c) => c.id === prev)) {
+      sel.value = prev;
+    }
+  }
+
   function renderForwardsTable(snap) {
+    syncClientSelect('f-client', snap.clients);
     const wrap = document.getElementById('forwards-table-container');
     if (!wrap) return;
     const chip = document.getElementById('forwards-active-chip');
@@ -1000,6 +1052,7 @@
   }
 
   function renderHttpsTable(snap) {
+    syncClientSelect('hr-client', snap.clients);
     const wrap = document.getElementById('https-table-container');
     if (!wrap) return;
     const cnt = document.getElementById('https-count-title');
