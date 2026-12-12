@@ -5,33 +5,23 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use std::sync::Arc;
 
 use crate::server::web::AppState;
-use crate::server::web::auth::authenticate_page;
+use crate::server::web::auth::{PageSession, authenticate_page};
 use crate::server::web::views::{
-    AuditView, ClientView, ForwardView, HttpsRouteView, build_client_views, build_forward_views,
-    build_https_route_views, classify_audit_action, compute_dashboard_snapshot,
+    AuditView, ClientView, ForwardView, HttpsRouteView, ShellContext, build_shell_context,
+    classify_audit_action, compute_console_snapshot, compute_dashboard_snapshot,
     effective_port_specs, format_bytes, format_utc_timestamp,
 };
 
 #[derive(Template)]
 #[template(path = "login.html")]
 struct LoginTemplate {
-    logged_in: bool,
-    active_nav: &'static str,
-    csrf_token: &'static str,
+    shell: ShellContext,
 }
 
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct DashboardTemplate {
-    logged_in: bool,
-    active_nav: &'static str,
-    csrf_token: String,
-    clients_online: usize,
-    clients_total: usize,
-    forwards_active: usize,
-    forwards_total: usize,
-    https_routes_active: usize,
-    https_routes_total: usize,
+    shell: ShellContext,
     active_tcp_conns: u64,
     active_udp_flows: u64,
     total_rx_human: String,
@@ -41,23 +31,21 @@ struct DashboardTemplate {
     spki_fingerprint: String,
     clients: Vec<ClientView>,
     forwards: Vec<ForwardView>,
+    https_routes: Vec<HttpsRouteView>,
 }
 
 #[derive(Template)]
 #[template(path = "clients.html")]
 struct ClientsTemplate {
-    logged_in: bool,
-    active_nav: &'static str,
-    csrf_token: String,
+    shell: ShellContext,
+    control_addr: String,
     clients: Vec<ClientView>,
 }
 
 #[derive(Template)]
 #[template(path = "forwards.html")]
 struct ForwardsTemplate {
-    logged_in: bool,
-    active_nav: &'static str,
-    csrf_token: String,
+    shell: ShellContext,
     clients: Vec<ClientView>,
     forwards: Vec<ForwardView>,
 }
@@ -65,9 +53,7 @@ struct ForwardsTemplate {
 #[derive(Template)]
 #[template(path = "https.html")]
 struct HttpsTemplate {
-    logged_in: bool,
-    active_nav: &'static str,
-    csrf_token: String,
+    shell: ShellContext,
     proxy_enabled: bool,
     https_bind: String,
     http_bind: String,
@@ -78,29 +64,37 @@ struct HttpsTemplate {
 #[derive(Template)]
 #[template(path = "audit.html")]
 struct AuditTemplate {
-    logged_in: bool,
-    active_nav: &'static str,
-    csrf_token: String,
+    shell: ShellContext,
     entries: Vec<AuditView>,
 }
 
 #[derive(Template)]
 #[template(path = "settings.html")]
 struct SettingsTemplate {
-    logged_in: bool,
-    active_nav: &'static str,
-    csrf_token: String,
+    shell: ShellContext,
     ports_allow: String,
     ports_deny: String,
     control_port: u16,
     web_port: u16,
     behind_tls_proxy: bool,
     trusted_proxies: String,
+    active_sessions: usize,
+    spki_fingerprint: String,
+}
+
+#[derive(Template)]
+#[template(path = "not_found.html")]
+struct NotFoundTemplate {
+    shell: ShellContext,
 }
 
 fn render_html<T: Template>(tpl: T) -> Response {
+    render_html_with_status(StatusCode::OK, tpl)
+}
+
+fn render_html_with_status<T: Template>(status: StatusCode, tpl: T) -> Response {
     match tpl.render() {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => (status, Html(html)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("template render error: {e}"),
@@ -114,100 +108,107 @@ pub async fn page_login(State(st): State<Arc<AppState>>, headers: HeaderMap) -> 
         return Redirect::to("/").into_response();
     }
     render_html(LoginTemplate {
-        logged_in: false,
-        active_nav: "login",
-        csrf_token: "",
+        shell: ShellContext::unauthenticated("login", &st),
     })
 }
 
-pub async fn page_dashboard(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let session = match authenticate_page(&st, &headers) {
-        Ok(s) => s,
-        Err(r) => return r.into_response(),
-    };
-    let snap = compute_dashboard_snapshot(&st).await;
-    let clients = build_client_views(&st).await;
-    let forwards = build_forward_views(&st).await;
+pub async fn page_dashboard(
+    State(st): State<Arc<AppState>>,
+    PageSession(session): PageSession,
+) -> Response {
+    let snap = compute_console_snapshot(&st).await;
+    let shell = build_shell_context(
+        &st,
+        "dashboard",
+        session.username,
+        session.csrf_token,
+        &snap.dashboard,
+    );
     render_html(DashboardTemplate {
-        logged_in: true,
-        active_nav: "dashboard",
-        csrf_token: session.csrf_token,
-        clients_online: snap.clients_online,
-        clients_total: snap.clients_total,
-        forwards_active: snap.forwards_active,
-        forwards_total: snap.forwards_total,
-        https_routes_active: snap.https_routes_active,
-        https_routes_total: snap.https_routes_total,
-        active_tcp_conns: snap.active_tcp_conns,
-        active_udp_flows: snap.active_udp_flows,
-        total_rx_human: format_bytes(snap.total_rx_bytes),
-        total_tx_human: format_bytes(snap.total_tx_bytes),
-        control_addr: st.control_addr.to_string(),
-        https_proxy_addr: st
-            .https_proxy_addr
-            .map(|a| a.to_string())
-            .unwrap_or_default(),
-        spki_fingerprint: st.spki_fingerprint.clone(),
-        clients,
-        forwards,
+        shell,
+        active_tcp_conns: snap.dashboard.active_tcp_conns,
+        active_udp_flows: snap.dashboard.active_udp_flows,
+        total_rx_human: format_bytes(snap.dashboard.total_rx_bytes),
+        total_tx_human: format_bytes(snap.dashboard.total_tx_bytes),
+        control_addr: snap.server.control_addr,
+        https_proxy_addr: snap.server.https_proxy_addr,
+        spki_fingerprint: snap.server.spki_fingerprint,
+        clients: snap.clients,
+        forwards: snap.forwards,
+        https_routes: snap.https_routes,
     })
 }
 
-pub async fn page_clients(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let session = match authenticate_page(&st, &headers) {
-        Ok(s) => s,
-        Err(r) => return r.into_response(),
-    };
+pub async fn page_clients(
+    State(st): State<Arc<AppState>>,
+    PageSession(session): PageSession,
+) -> Response {
+    let snap = compute_console_snapshot(&st).await;
+    let shell = build_shell_context(
+        &st,
+        "clients",
+        session.username,
+        session.csrf_token,
+        &snap.dashboard,
+    );
     render_html(ClientsTemplate {
-        logged_in: true,
-        active_nav: "clients",
-        csrf_token: session.csrf_token,
-        clients: build_client_views(&st).await,
+        shell,
+        control_addr: snap.server.control_addr,
+        clients: snap.clients,
     })
 }
 
-pub async fn page_forwards(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let session = match authenticate_page(&st, &headers) {
-        Ok(s) => s,
-        Err(r) => return r.into_response(),
-    };
+pub async fn page_forwards(
+    State(st): State<Arc<AppState>>,
+    PageSession(session): PageSession,
+) -> Response {
+    let snap = compute_console_snapshot(&st).await;
+    let shell = build_shell_context(
+        &st,
+        "forwards",
+        session.username,
+        session.csrf_token,
+        &snap.dashboard,
+    );
     render_html(ForwardsTemplate {
-        logged_in: true,
-        active_nav: "forwards",
-        csrf_token: session.csrf_token,
-        clients: build_client_views(&st).await,
-        forwards: build_forward_views(&st).await,
+        shell,
+        clients: snap.clients,
+        forwards: snap.forwards,
     })
 }
 
-pub async fn page_https(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let session = match authenticate_page(&st, &headers) {
-        Ok(s) => s,
-        Err(r) => return r.into_response(),
-    };
+pub async fn page_https(
+    State(st): State<Arc<AppState>>,
+    PageSession(session): PageSession,
+) -> Response {
+    let snap = compute_console_snapshot(&st).await;
+    let shell = build_shell_context(
+        &st,
+        "https",
+        session.username,
+        session.csrf_token,
+        &snap.dashboard,
+    );
+    let https_bind = st
+        .https_proxy_addr
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| st.config.https_proxy.https_bind.to_string());
     render_html(HttpsTemplate {
-        logged_in: true,
-        active_nav: "https",
-        csrf_token: session.csrf_token,
-        proxy_enabled: st.https_proxy_addr.is_some(),
-        https_bind: st
-            .https_proxy_addr
-            .map(|a| a.to_string())
-            .unwrap_or_else(|| st.config.https_proxy.https_bind.to_string()),
-        http_bind: st
-            .http_redirect_addr
-            .map(|a| a.to_string())
-            .unwrap_or_default(),
-        clients: build_client_views(&st).await,
-        routes: build_https_route_views(&st).await,
+        shell,
+        proxy_enabled: snap.server.https_proxy_enabled,
+        https_bind,
+        http_bind: snap.server.http_redirect_addr,
+        clients: snap.clients,
+        routes: snap.https_routes,
     })
 }
 
-pub async fn page_audit(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let session = match authenticate_page(&st, &headers) {
-        Ok(s) => s,
-        Err(r) => return r.into_response(),
-    };
+pub async fn page_audit(
+    State(st): State<Arc<AppState>>,
+    PageSession(session): PageSession,
+) -> Response {
+    let dash = compute_dashboard_snapshot(&st).await;
+    let shell = build_shell_context(&st, "audit", session.username, session.csrf_token, &dash);
     let rows = st.store.list_audit(200).await.unwrap_or_default();
     let entries = rows
         .into_iter()
@@ -221,19 +222,15 @@ pub async fn page_audit(State(st): State<Arc<AppState>>, headers: HeaderMap) -> 
             detail_json: r.detail_json,
         })
         .collect();
-    render_html(AuditTemplate {
-        logged_in: true,
-        active_nav: "audit",
-        csrf_token: session.csrf_token,
-        entries,
-    })
+    render_html(AuditTemplate { shell, entries })
 }
 
-pub async fn page_settings(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let session = match authenticate_page(&st, &headers) {
-        Ok(s) => s,
-        Err(r) => return r.into_response(),
-    };
+pub async fn page_settings(
+    State(st): State<Arc<AppState>>,
+    PageSession(session): PageSession,
+) -> Response {
+    let dash = compute_dashboard_snapshot(&st).await;
+    let shell = build_shell_context(&st, "settings", session.username, session.csrf_token, &dash);
     let (allow, deny) = effective_port_specs(&st).await;
     let trusted_proxies = st
         .config
@@ -244,14 +241,31 @@ pub async fn page_settings(State(st): State<Arc<AppState>>, headers: HeaderMap) 
         .collect::<Vec<_>>()
         .join(", ");
     render_html(SettingsTemplate {
-        logged_in: true,
-        active_nav: "settings",
-        csrf_token: session.csrf_token,
+        shell,
         ports_allow: allow.join(", "),
         ports_deny: deny.join(", "),
         control_port: st.control_addr.port(),
         web_port: st.config.web.bind.port(),
         behind_tls_proxy: st.config.web.behind_tls_proxy,
         trusted_proxies,
+        active_sessions: dash.active_sessions,
+        spki_fingerprint: st.spki_fingerprint.clone(),
     })
+}
+
+pub async fn page_not_found(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let shell = match authenticate_page(&st, &headers) {
+        Ok(session) => {
+            let dash = compute_dashboard_snapshot(&st).await;
+            build_shell_context(
+                &st,
+                "not_found",
+                session.username,
+                session.csrf_token,
+                &dash,
+            )
+        }
+        Err(_) => ShellContext::unauthenticated("not_found", &st),
+    };
+    render_html_with_status(StatusCode::NOT_FOUND, NotFoundTemplate { shell })
 }

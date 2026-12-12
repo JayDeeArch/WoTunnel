@@ -1,34 +1,42 @@
 {% extends "base.html" %}
 {% block title %}Sign In — PortLink{% endblock %}
-{% block content %}
-<div class="auth-shell">
-  <div class="auth-card">
-    <div class="auth-brand">
-      <span class="brand-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M5 12h14"/>
-          <path d="m13 6 6 6-6 6"/>
-          <path d="m11 18-6-6 6-6"/>
-        </svg>
-      </span>
-      <h1>Sign in to PortLink</h1>
-      <p>Manage reverse TCP &amp; UDP tunnel clients and rules</p>
+{% block auth_content %}
+<div class="auth-card glass-panel">
+  <div class="auth-emblem" aria-hidden="true">
+    <div class="orbital-ring"></div>
+    <span class="brand-orb brand-orb-lg">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M5 12h14"/>
+        <path d="m13 6 6 6-6 6"/>
+        <path d="m11 18-6-6 6-6"/>
+      </svg>
+    </span>
+  </div>
+
+  <div class="auth-heading">
+    <h1>PortLink Control Plane</h1>
+    <p>Encrypted TLS 1.3 reverse tunnel &amp; HTTPS edge console</p>
+  </div>
+
+  <form id="login-form" class="form-stack">
+    <div class="field">
+      <label for="username">Operator Username</label>
+      <input id="username" value="admin" required autocomplete="username" autofocus>
     </div>
-    <form id="login-form" class="form-stack">
-      <div class="field">
-        <label for="username">Username</label>
-        <input id="username" value="admin" required autocomplete="username" autofocus>
+    <div class="field">
+      <label for="password">Access Password</label>
+      <div class="input-group">
+        <input id="password" type="password" required autocomplete="current-password" placeholder="Enter admin password">
+        <button id="toggle-login-pw" type="button" class="secondary sm">Show</button>
       </div>
-      <div class="field">
-        <label for="password">Password</label>
-        <div class="input-group">
-          <input id="password" type="password" required autocomplete="current-password" placeholder="Enter admin password">
-          <button id="toggle-login-pw" type="button" class="secondary sm">Show</button>
-        </div>
-      </div>
-      <button type="submit" class="btn-full">Sign in</button>
-      <div id="login-msg" class="msg"></div>
-    </form>
+    </div>
+    <button type="submit" class="btn-primary btn-full">Authenticate &rarr;</button>
+    <div id="login-msg" class="msg"></div>
+  </form>
+
+  <div class="auth-footer">
+    <span class="status-chip chip-muted">TLS 1.3 + SPKI Pinning</span>
+    <span class="mono small muted">v{{ shell.version }}</span>
   </div>
 </div>
 {% endblock %}

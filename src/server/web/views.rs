@@ -8,7 +8,47 @@ use crate::proto::{Proto, ProxyProtocol, RuleClientState};
 use crate::server::forward::RuleRuntimeState;
 use crate::server::web::AppState;
 
-#[derive(Serialize)]
+/// Shared shell state passed to every Askama page template extending `base.html`.
+#[derive(Clone, Serialize)]
+pub struct ShellContext {
+    pub logged_in: bool,
+    pub active_nav: &'static str,
+    pub csrf_token: String,
+    pub username: String,
+    pub clients_online: usize,
+    pub clients_total: usize,
+    pub forwards_active: usize,
+    pub forwards_total: usize,
+    pub https_routes_active: usize,
+    pub https_routes_total: usize,
+    pub https_proxy_enabled: bool,
+    pub control_port: u16,
+    pub uptime_human: String,
+    pub version: &'static str,
+}
+
+impl ShellContext {
+    pub fn unauthenticated(active_nav: &'static str, st: &AppState) -> Self {
+        Self {
+            logged_in: false,
+            active_nav,
+            csrf_token: String::new(),
+            username: String::new(),
+            clients_online: 0,
+            clients_total: 0,
+            forwards_active: 0,
+            forwards_total: 0,
+            https_routes_active: 0,
+            https_routes_total: 0,
+            https_proxy_enabled: st.https_proxy_addr.is_some(),
+            control_port: st.control_addr.port(),
+            uptime_human: format_duration(st.sessions.uptime_secs()),
+            version: env!("CARGO_PKG_VERSION"),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
 pub struct DashboardSnapshot {
     pub clients_online: usize,
     pub clients_total: usize,
@@ -20,6 +60,9 @@ pub struct DashboardSnapshot {
     pub active_udp_flows: u64,
     pub total_rx_bytes: u64,
     pub total_tx_bytes: u64,
+    pub uptime_secs: u64,
+    pub active_sessions: usize,
+    pub https_proxy_enabled: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -28,6 +71,7 @@ pub struct PortSettingsDto {
     pub deny: Vec<String>,
 }
 
+#[derive(Clone, Serialize)]
 pub struct ClientView {
     pub id: String,
     pub name: String,
@@ -35,10 +79,18 @@ pub struct ClientView {
     pub online: bool,
     pub rtt_ms: u64,
     pub version: String,
+    pub os: String,
     pub last_ip: String,
     pub last_seen_human: String,
+    pub forwards_count: usize,
+    pub https_routes_count: usize,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_human: String,
+    pub tx_human: String,
 }
 
+#[derive(Clone, Serialize)]
 pub struct ForwardView {
     pub id: String,
     pub client_id: String,
@@ -57,6 +109,8 @@ pub struct ForwardView {
     pub unbind_when_offline: bool,
     pub status: String,
     pub status_kind: &'static str,
+    pub active_conns: u64,
+    pub active_udp_flows: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_human: String,
@@ -64,6 +118,7 @@ pub struct ForwardView {
     pub enabled: bool,
 }
 
+#[derive(Clone, Serialize)]
 pub struct HttpsRouteView {
     pub id: String,
     pub client_id: String,
@@ -78,6 +133,7 @@ pub struct HttpsRouteView {
     pub max_conns: u32,
     pub status: String,
     pub status_kind: &'static str,
+    pub active_conns: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_human: String,
@@ -85,6 +141,7 @@ pub struct HttpsRouteView {
     pub enabled: bool,
 }
 
+#[derive(Clone, Serialize)]
 pub struct AuditView {
     pub ts: i64,
     pub ts_human: String,
@@ -93,6 +150,74 @@ pub struct AuditView {
     pub action_category: &'static str,
     pub target_id: String,
     pub detail_json: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ServerInfoView {
+    pub control_addr: String,
+    pub https_proxy_addr: String,
+    pub http_redirect_addr: String,
+    pub spki_fingerprint: String,
+    pub https_proxy_enabled: bool,
+    pub behind_tls_proxy: bool,
+    pub uptime_secs: u64,
+    pub uptime_human: String,
+    pub version: &'static str,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ConsoleSnapshot {
+    pub dashboard: DashboardSnapshot,
+    pub server: ServerInfoView,
+    pub clients: Vec<ClientView>,
+    pub forwards: Vec<ForwardView>,
+    pub https_routes: Vec<HttpsRouteView>,
+}
+
+pub fn build_server_info(st: &AppState) -> ServerInfoView {
+    let uptime_secs = st.sessions.uptime_secs();
+    ServerInfoView {
+        control_addr: st.control_addr.to_string(),
+        https_proxy_addr: st
+            .https_proxy_addr
+            .map(|a| a.to_string())
+            .unwrap_or_default(),
+        http_redirect_addr: st
+            .http_redirect_addr
+            .map(|a| a.to_string())
+            .unwrap_or_default(),
+        spki_fingerprint: st.spki_fingerprint.clone(),
+        https_proxy_enabled: st.https_proxy_addr.is_some(),
+        behind_tls_proxy: st.config.web.behind_tls_proxy,
+        uptime_secs,
+        uptime_human: format_duration(uptime_secs),
+        version: env!("CARGO_PKG_VERSION"),
+    }
+}
+
+pub fn build_shell_context(
+    st: &AppState,
+    active_nav: &'static str,
+    username: String,
+    csrf_token: String,
+    snap: &DashboardSnapshot,
+) -> ShellContext {
+    ShellContext {
+        logged_in: true,
+        active_nav,
+        csrf_token,
+        username,
+        clients_online: snap.clients_online,
+        clients_total: snap.clients_total,
+        forwards_active: snap.forwards_active,
+        forwards_total: snap.forwards_total,
+        https_routes_active: snap.https_routes_active,
+        https_routes_total: snap.https_routes_total,
+        https_proxy_enabled: snap.https_proxy_enabled,
+        control_port: st.control_addr.port(),
+        uptime_human: format_duration(snap.uptime_secs),
+        version: env!("CARGO_PKG_VERSION"),
+    }
 }
 
 pub async fn compute_dashboard_snapshot(st: &AppState) -> DashboardSnapshot {
@@ -148,44 +273,55 @@ pub async fn compute_dashboard_snapshot(st: &AppState) -> DashboardSnapshot {
         active_udp_flows,
         total_rx_bytes,
         total_tx_bytes,
+        uptime_secs: st.sessions.uptime_secs(),
+        active_sessions: st.sessions.active_count(),
+        https_proxy_enabled: st.https_proxy_addr.is_some(),
     }
 }
 
-pub async fn build_client_views(st: &AppState) -> Vec<ClientView> {
-    let rows = st.store.list_clients().await.unwrap_or_default();
-    rows.into_iter()
-        .map(|c| {
-            let cs = st.stats.client(&c.id);
-            let online = cs.online.load(Ordering::Relaxed);
-            let last_seen_human = c
-                .last_seen_at
-                .map(format_utc_timestamp)
-                .unwrap_or_else(|| "Never".into());
-            ClientView {
-                id: c.id,
-                name: c.name,
-                enabled: c.enabled,
-                online,
-                rtt_ms: cs.last_rtt_ms.load(Ordering::Relaxed),
-                version: c.version.unwrap_or_else(|| "—".into()),
-                last_ip: c.last_ip.unwrap_or_else(|| "—".into()),
-                last_seen_human,
-            }
-        })
-        .collect()
-}
+pub async fn compute_console_snapshot(st: &AppState) -> ConsoleSnapshot {
+    let client_rows = st.store.list_clients().await.unwrap_or_default();
+    let forward_rows = st.store.list_forwards().await.unwrap_or_default();
+    let https_rows = st.store.list_https_routes().await.unwrap_or_default();
 
-pub async fn build_forward_views(st: &AppState) -> Vec<ForwardView> {
-    let clients = st.store.list_clients().await.unwrap_or_default();
-    let client_names: HashMap<String, String> =
-        clients.into_iter().map(|c| (c.id, c.name)).collect();
-    let forwards = st.store.list_forwards().await.unwrap_or_default();
-    forwards
+    let client_names: HashMap<String, String> = client_rows
+        .iter()
+        .map(|c| (c.id.clone(), c.name.clone()))
+        .collect();
+
+    let mut per_client_fwds: HashMap<String, usize> = HashMap::new();
+    let mut per_client_https: HashMap<String, usize> = HashMap::new();
+    let mut per_client_bytes: HashMap<String, (u64, u64)> = HashMap::new();
+
+    let mut forwards_active = 0usize;
+    let mut active_tcp_conns = 0u64;
+    let mut active_udp_flows = 0u64;
+    let mut total_rx_bytes = 0u64;
+    let mut total_tx_bytes = 0u64;
+
+    let forwards: Vec<ForwardView> = forward_rows
         .into_iter()
         .map(|f| {
             let status = compute_rule_status(st, &f.id, &f.client_id, f.enabled);
+            if status == "Active" {
+                forwards_active += 1;
+            }
             let status_kind = classify_status(&status);
-            let (rx_bytes, tx_bytes) = st.stats.rule(&f.id).bytes.snapshot();
+            let rs = st.stats.rule(&f.id);
+            let rule_tcp = rs.active_conns.load(Ordering::Relaxed);
+            let rule_udp = rs.active_udp_flows.load(Ordering::Relaxed);
+            let (rx_bytes, tx_bytes) = rs.bytes.snapshot();
+
+            active_tcp_conns += rule_tcp;
+            active_udp_flows += rule_udp;
+            total_rx_bytes += rx_bytes;
+            total_tx_bytes += tx_bytes;
+
+            *per_client_fwds.entry(f.client_id.clone()).or_default() += 1;
+            let entry = per_client_bytes.entry(f.client_id.clone()).or_default();
+            entry.0 += rx_bytes;
+            entry.1 += tx_bytes;
+
             let client_name = client_names
                 .get(&f.client_id)
                 .cloned()
@@ -197,6 +333,7 @@ pub async fn build_forward_views(st: &AppState) -> Vec<ForwardView> {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
+
             ForwardView {
                 id: f.id,
                 client_id: f.client_id,
@@ -215,6 +352,8 @@ pub async fn build_forward_views(st: &AppState) -> Vec<ForwardView> {
                 unbind_when_offline: f.unbind_when_offline,
                 status,
                 status_kind,
+                active_conns: rule_tcp,
+                active_udp_flows: rule_udp,
                 rx_bytes,
                 tx_bytes,
                 rx_human: format_bytes(rx_bytes),
@@ -222,20 +361,30 @@ pub async fn build_forward_views(st: &AppState) -> Vec<ForwardView> {
                 enabled: f.enabled,
             }
         })
-        .collect()
-}
+        .collect();
 
-pub async fn build_https_route_views(st: &AppState) -> Vec<HttpsRouteView> {
-    let clients = st.store.list_clients().await.unwrap_or_default();
-    let client_names: HashMap<String, String> =
-        clients.into_iter().map(|c| (c.id, c.name)).collect();
-    let routes = st.store.list_https_routes().await.unwrap_or_default();
-    routes
+    let mut https_routes_active = 0usize;
+    let https_routes: Vec<HttpsRouteView> = https_rows
         .into_iter()
         .map(|r| {
             let status = compute_https_route_status(st, &r.id, &r.client_id, r.enabled);
+            if status == "Active" {
+                https_routes_active += 1;
+            }
             let status_kind = classify_status(&status);
-            let (rx_bytes, tx_bytes) = st.stats.rule(&r.id).bytes.snapshot();
+            let rs = st.stats.rule(&r.id);
+            let route_tcp = rs.active_conns.load(Ordering::Relaxed);
+            let (rx_bytes, tx_bytes) = rs.bytes.snapshot();
+
+            active_tcp_conns += route_tcp;
+            total_rx_bytes += rx_bytes;
+            total_tx_bytes += tx_bytes;
+
+            *per_client_https.entry(r.client_id.clone()).or_default() += 1;
+            let entry = per_client_bytes.entry(r.client_id.clone()).or_default();
+            entry.0 += rx_bytes;
+            entry.1 += tx_bytes;
+
             let client_name = client_names
                 .get(&r.client_id)
                 .cloned()
@@ -247,6 +396,7 @@ pub async fn build_https_route_views(st: &AppState) -> Vec<HttpsRouteView> {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
+
             HttpsRouteView {
                 id: r.id,
                 client_id: r.client_id,
@@ -261,6 +411,7 @@ pub async fn build_https_route_views(st: &AppState) -> Vec<HttpsRouteView> {
                 max_conns: r.max_conns,
                 status,
                 status_kind,
+                active_conns: route_tcp,
                 rx_bytes,
                 tx_bytes,
                 rx_human: format_bytes(rx_bytes),
@@ -268,7 +419,74 @@ pub async fn build_https_route_views(st: &AppState) -> Vec<HttpsRouteView> {
                 enabled: r.enabled,
             }
         })
-        .collect()
+        .collect();
+
+    let mut clients_online = 0usize;
+    let clients: Vec<ClientView> = client_rows
+        .into_iter()
+        .map(|c| {
+            let cs = st.stats.client(&c.id);
+            let online = cs.online.load(Ordering::Relaxed);
+            if online {
+                clients_online += 1;
+            }
+            let session_os = st
+                .registry
+                .get_session(&c.id)
+                .map(|s| s.os.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "—".into());
+            let last_seen_human = c
+                .last_seen_at
+                .map(format_utc_timestamp)
+                .unwrap_or_else(|| "Never".into());
+            let forwards_count = per_client_fwds.get(&c.id).copied().unwrap_or(0);
+            let https_routes_count = per_client_https.get(&c.id).copied().unwrap_or(0);
+            let (rx_bytes, tx_bytes) = per_client_bytes.get(&c.id).copied().unwrap_or((0, 0));
+
+            ClientView {
+                id: c.id,
+                name: c.name,
+                enabled: c.enabled,
+                online,
+                rtt_ms: cs.last_rtt_ms.load(Ordering::Relaxed),
+                version: c.version.unwrap_or_else(|| "—".into()),
+                os: session_os,
+                last_ip: c.last_ip.unwrap_or_else(|| "—".into()),
+                last_seen_human,
+                forwards_count,
+                https_routes_count,
+                rx_bytes,
+                tx_bytes,
+                rx_human: format_bytes(rx_bytes),
+                tx_human: format_bytes(tx_bytes),
+            }
+        })
+        .collect();
+
+    let dashboard = DashboardSnapshot {
+        clients_online,
+        clients_total: clients.len(),
+        forwards_active,
+        forwards_total: forwards.len(),
+        https_routes_active,
+        https_routes_total: https_routes.len(),
+        active_tcp_conns,
+        active_udp_flows,
+        total_rx_bytes,
+        total_tx_bytes,
+        uptime_secs: st.sessions.uptime_secs(),
+        active_sessions: st.sessions.active_count(),
+        https_proxy_enabled: st.https_proxy_addr.is_some(),
+    };
+
+    ConsoleSnapshot {
+        dashboard,
+        server: build_server_info(st),
+        clients,
+        forwards,
+        https_routes,
+    }
 }
 
 pub fn compute_rule_status(st: &AppState, rule_id: &str, client_id: &str, enabled: bool) -> String {
@@ -393,6 +611,23 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+pub fn format_duration(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem_secs = secs % 60;
+
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m {rem_secs}s")
+    } else {
+        format!("{rem_secs}s")
+    }
+}
+
 /// Format a Unix epoch timestamp (seconds) as `YYYY-MM-DD HH:MM:SS UTC`
 /// using Howard Hinnant's civil-from-days algorithm without external date crates.
 pub fn format_utc_timestamp(ts: i64) -> String {
@@ -430,6 +665,15 @@ mod tests {
         assert_eq!(format_bytes(1536), "1.5 KiB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 MiB");
         assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GiB");
+    }
+
+    #[test]
+    fn formats_human_readable_durations() {
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(45), "45s");
+        assert_eq!(format_duration(125), "2m 5s");
+        assert_eq!(format_duration(7_380), "2h 3m");
+        assert_eq!(format_duration(90_000), "1d 1h");
     }
 
     #[test]

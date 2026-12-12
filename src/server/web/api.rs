@@ -16,19 +16,25 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::config::PortPolicy;
 use crate::proto::{Proto, ProxyProtocol};
 use crate::server::control::ClientAuthRecord;
-use crate::server::forward::{ForwardInput, ManageError};
+use crate::server::forward::ForwardInput;
 use crate::server::https_proxy::HttpsRouteInput;
-use crate::server::store::StoreError;
 use crate::server::web::AppState;
 use crate::server::web::auth::{
-    authenticate_api, build_session_cookie, extract_client_ip, hash_password, verify_password,
+    AuthSession, CsrfSession, authenticate_api, build_session_cookie, extract_client_ip,
+    hash_password, verify_password,
 };
+use crate::server::web::error::WebError;
 use crate::server::web::views::{
-    PortSettingsDto, compute_dashboard_snapshot, compute_https_route_status, compute_rule_status,
-    effective_port_policy, effective_port_specs, render_client_toml, runtime_reserved_ports,
+    PortSettingsDto, compute_console_snapshot, compute_dashboard_snapshot,
+    compute_https_route_status, compute_rule_status, effective_port_policy, effective_port_specs,
+    render_client_toml, runtime_reserved_ports,
 };
 
 const SESSION_COOKIE_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+
+// ============================================================================
+// Authentication & Session Endpoints
+// ============================================================================
 
 #[derive(Deserialize)]
 pub struct LoginReq {
@@ -41,7 +47,7 @@ pub async fn api_login(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<LoginReq>,
-) -> Response {
+) -> Result<Response, WebError> {
     let ip = extract_client_ip(
         addr.ip(),
         &headers,
@@ -49,10 +55,9 @@ pub async fn api_login(
         &st.config.web.trusted_proxies,
     );
     if !st.login_limiter.check_allowed(ip) {
-        return json_error(
-            StatusCode::TOO_MANY_REQUESTS,
+        return Err(WebError::too_many_requests(
             "too many failed attempts; try again shortly",
-        );
+        ));
     }
 
     if req.username.is_empty()
@@ -61,14 +66,10 @@ pub async fn api_login(
         || req.password.len() > 1024
     {
         st.login_limiter.record_failure(ip);
-        return json_error(StatusCode::UNAUTHORIZED, "invalid username or password");
+        return Err(WebError::unauthorized("invalid username or password"));
     }
 
-    let user_opt = match st.store.get_admin_user(&req.username).await {
-        Ok(u) => u,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-
+    let user_opt = st.store.get_admin_user(&req.username).await?;
     let valid = match user_opt {
         Some(u) => verify_password(req.password, u.password_hash).await,
         None => false,
@@ -76,7 +77,7 @@ pub async fn api_login(
 
     if !valid {
         st.login_limiter.record_failure(ip);
-        return json_error(StatusCode::UNAUTHORIZED, "invalid username or password");
+        return Err(WebError::unauthorized("invalid username or password"));
     }
 
     st.login_limiter.clear(ip);
@@ -89,13 +90,14 @@ pub async fn api_login(
 
     let mut resp = Json(serde_json::json!({
         "ok": true,
+        "username": session.username,
         "csrf_token": session.csrf_token,
     }))
     .into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
-    resp
+    Ok(resp)
 }
 
 pub async fn api_logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -110,6 +112,18 @@ pub async fn api_logout(State(st): State<Arc<AppState>>, headers: HeaderMap) -> 
     resp
 }
 
+pub async fn api_me(
+    State(st): State<Arc<AppState>>,
+    AuthSession(session): AuthSession,
+) -> Response {
+    Json(serde_json::json!({
+        "username": session.username,
+        "csrf_token": session.csrf_token,
+        "active_sessions": st.sessions.active_count(),
+    }))
+    .into_response()
+}
+
 #[derive(Deserialize)]
 pub struct ChangePasswordReq {
     current_password: String,
@@ -118,18 +132,13 @@ pub struct ChangePasswordReq {
 
 pub async fn api_change_password(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Json(req): Json<ChangePasswordReq>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
+) -> Result<Response, WebError> {
     if req.new_password.len() < 8 {
-        return json_error(
-            StatusCode::BAD_REQUEST,
+        return Err(WebError::bad_request(
             "new password must be at least 8 characters",
-        );
+        ));
     }
     let Some(user) = st
         .store
@@ -138,32 +147,42 @@ pub async fn api_change_password(
         .ok()
         .flatten()
     else {
-        return json_error(StatusCode::UNAUTHORIZED, "user not found");
+        return Err(WebError::unauthorized("user not found"));
     };
     if !verify_password(req.current_password, user.password_hash).await {
-        return json_error(StatusCode::UNAUTHORIZED, "current password is incorrect");
+        return Err(WebError::unauthorized("current password is incorrect"));
     }
-    let new_hash = match hash_password(req.new_password).await {
-        Ok(h) => h,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    if let Err(e) = st
-        .store
-        .update_admin_password(session.username.clone(), new_hash, session.username)
+    let new_hash = hash_password(req.new_password)
         .await
-    {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
+        .map_err(|e| WebError::internal(e.to_string()))?;
+    st.store
+        .update_admin_password(session.username.clone(), new_hash, session.username)
+        .await?;
     st.sessions.invalidate_all();
-    Json(serde_json::json!({ "ok": true })).into_response()
+    Ok(Json(serde_json::json!({ "ok": true })).into_response())
 }
 
-pub async fn api_dashboard(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = authenticate_api(&st, &headers, false) {
-        return e.into_response();
-    }
+// ============================================================================
+// Dashboard & Live Console Snapshot Endpoints
+// ============================================================================
+
+pub async fn api_dashboard(
+    State(st): State<Arc<AppState>>,
+    AuthSession(_session): AuthSession,
+) -> Response {
     Json(compute_dashboard_snapshot(&st).await).into_response()
 }
+
+pub async fn api_snapshot(
+    State(st): State<Arc<AppState>>,
+    AuthSession(_session): AuthSession,
+) -> Response {
+    Json(compute_console_snapshot(&st).await).into_response()
+}
+
+// ============================================================================
+// Clients API
+// ============================================================================
 
 #[derive(Serialize)]
 struct ClientApiDto {
@@ -177,14 +196,11 @@ struct ClientApiDto {
     version: Option<String>,
 }
 
-pub async fn api_list_clients(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = authenticate_api(&st, &headers, false) {
-        return e.into_response();
-    }
-    let rows = match st.store.list_clients().await {
-        Ok(r) => r,
-        Err(e) => return map_store_err(e),
-    };
+pub async fn api_list_clients(
+    State(st): State<Arc<AppState>>,
+    AuthSession(_session): AuthSession,
+) -> Result<Response, WebError> {
+    let rows = st.store.list_clients().await?;
     let out: Vec<ClientApiDto> = rows
         .into_iter()
         .map(|c| {
@@ -201,7 +217,7 @@ pub async fn api_list_clients(State(st): State<Arc<AppState>>, headers: HeaderMa
             }
         })
         .collect();
-    Json(out).into_response()
+    Ok(Json(out).into_response())
 }
 
 #[derive(Deserialize)]
@@ -211,17 +227,10 @@ pub struct CreateClientReq {
 
 pub async fn api_create_client(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Json(req): Json<CreateClientReq>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    let (row, raw_token) = match st.store.create_client(req.name, session.username).await {
-        Ok(pair) => pair,
-        Err(e) => return map_store_err(e),
-    };
+) -> Result<Response, WebError> {
+    let (row, raw_token) = st.store.create_client(req.name, session.username).await?;
     st.registry.upsert_client_auth(ClientAuthRecord::from(&row));
 
     let client_toml = render_client_toml(
@@ -229,7 +238,7 @@ pub async fn api_create_client(
         &raw_token,
         &st.spki_fingerprint,
     );
-    (
+    Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
             "id": row.id,
@@ -238,7 +247,7 @@ pub async fn api_create_client(
             "client_toml": client_toml,
         })),
     )
-        .into_response()
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -249,71 +258,58 @@ pub struct UpdateClientReq {
 
 pub async fn api_update_client(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Path(id): Path<String>,
     Json(req): Json<UpdateClientReq>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    let row = match st
+) -> Result<Response, WebError> {
+    let row = st
         .store
         .update_client(id, req.name, req.enabled, session.username)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return map_store_err(e),
-    };
+        .await?;
     st.registry.upsert_client_auth(ClientAuthRecord::from(&row));
-    Json(serde_json::json!({ "id": row.id, "name": row.name, "enabled": row.enabled }))
-        .into_response()
+    Ok(Json(serde_json::json!({
+        "id": row.id,
+        "name": row.name,
+        "enabled": row.enabled,
+    }))
+    .into_response())
 }
 
 pub async fn api_rotate_token(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Path(id): Path<String>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    let (row, raw_token) = match st.store.rotate_client_token(id, session.username).await {
-        Ok(pair) => pair,
-        Err(e) => return map_store_err(e),
-    };
+) -> Result<Response, WebError> {
+    let (row, raw_token) = st.store.rotate_client_token(id, session.username).await?;
     st.registry.rotate_client_token(&row.id, row.token_hash);
     let client_toml = render_client_toml(
         &st.control_addr.to_string(),
         &raw_token,
         &st.spki_fingerprint,
     );
-    Json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "id": row.id,
         "token": raw_token,
         "client_toml": client_toml,
     }))
-    .into_response()
+    .into_response())
 }
 
 pub async fn api_delete_client(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Path(id): Path<String>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
+) -> Result<Response, WebError> {
     st.forward_manager.unbind_client_forwards(&id).await;
     st.https_proxy.remove_client_routes(&id).await;
-    if let Err(e) = st.store.delete_client(id.clone(), session.username).await {
-        return map_store_err(e);
-    }
+    st.store.delete_client(id.clone(), session.username).await?;
     st.registry.remove_client(&id);
-    Json(serde_json::json!({ "ok": true })).into_response()
+    Ok(Json(serde_json::json!({ "ok": true })).into_response())
 }
+
+// ============================================================================
+// TCP / UDP Forward Rules API
+// ============================================================================
 
 #[derive(Serialize)]
 struct ForwardApiDto {
@@ -336,14 +332,11 @@ struct ForwardApiDto {
     tx_bytes: u64,
 }
 
-pub async fn api_list_forwards(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = authenticate_api(&st, &headers, false) {
-        return e.into_response();
-    }
-    let rows = match st.store.list_forwards().await {
-        Ok(r) => r,
-        Err(e) => return map_store_err(e),
-    };
+pub async fn api_list_forwards(
+    State(st): State<Arc<AppState>>,
+    AuthSession(_session): AuthSession,
+) -> Result<Response, WebError> {
+    let rows = st.store.list_forwards().await?;
     let out: Vec<ForwardApiDto> = rows
         .into_iter()
         .map(|f| {
@@ -370,7 +363,7 @@ pub async fn api_list_forwards(State(st): State<Arc<AppState>>, headers: HeaderM
             }
         })
         .collect();
-    Json(out).into_response()
+    Ok(Json(out).into_response())
 }
 
 #[derive(Deserialize)]
@@ -426,18 +419,13 @@ impl From<ForwardReq> for ForwardInput {
 
 pub async fn api_create_forward(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Json(req): Json<ForwardReq>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    let policy = match effective_port_policy(&st).await {
-        Ok(p) => p,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    match st
+) -> Result<Response, WebError> {
+    let policy = effective_port_policy(&st)
+        .await
+        .map_err(WebError::internal)?;
+    let row = st
         .forward_manager
         .add_forward_live(
             &st.store,
@@ -446,32 +434,24 @@ pub async fn api_create_forward(
             &session.username,
             &st.shutdown,
         )
-        .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "id": row.id, "public_port": row.public_port })),
-        )
-            .into_response(),
-        Err(e) => map_manage_err(e),
-    }
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "id": row.id, "public_port": row.public_port })),
+    )
+        .into_response())
 }
 
 pub async fn api_update_forward(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Path(id): Path<String>,
     Json(req): Json<ForwardReq>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    let policy = match effective_port_policy(&st).await {
-        Ok(p) => p,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    match st
+) -> Result<Response, WebError> {
+    let policy = effective_port_policy(&st)
+        .await
+        .map_err(WebError::internal)?;
+    let row = st
         .forward_manager
         .update_forward_live(
             &st.store,
@@ -481,13 +461,8 @@ pub async fn api_update_forward(
             &session.username,
             &st.shutdown,
         )
-        .await
-    {
-        Ok(row) => {
-            Json(serde_json::json!({ "id": row.id, "enabled": row.enabled })).into_response()
-        }
-        Err(e) => map_manage_err(e),
-    }
+        .await?;
+    Ok(Json(serde_json::json!({ "id": row.id, "enabled": row.enabled })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -497,19 +472,14 @@ pub struct ToggleReq {
 
 pub async fn api_toggle_forward(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Path(id): Path<String>,
     Json(req): Json<ToggleReq>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    let policy = match effective_port_policy(&st).await {
-        Ok(p) => p,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    match st
+) -> Result<Response, WebError> {
+    let policy = effective_port_policy(&st)
+        .await
+        .map_err(WebError::internal)?;
+    let row = st
         .forward_manager
         .toggle_forward_live(
             &st.store,
@@ -519,32 +489,19 @@ pub async fn api_toggle_forward(
             &session.username,
             &st.shutdown,
         )
-        .await
-    {
-        Ok(row) => {
-            Json(serde_json::json!({ "id": row.id, "enabled": row.enabled })).into_response()
-        }
-        Err(e) => map_manage_err(e),
-    }
+        .await?;
+    Ok(Json(serde_json::json!({ "id": row.id, "enabled": row.enabled })).into_response())
 }
 
 pub async fn api_delete_forward(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Path(id): Path<String>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    match st
-        .forward_manager
+) -> Result<Response, WebError> {
+    st.forward_manager
         .delete_forward_live(&st.store, &id, &session.username)
-        .await
-    {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => map_manage_err(e),
-    }
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })).into_response())
 }
 
 // ============================================================================
@@ -603,15 +560,9 @@ impl From<HttpsRouteReq> for HttpsRouteInput {
 
 pub async fn api_list_https_routes(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(e) = authenticate_api(&st, &headers, false) {
-        return e.into_response();
-    }
-    let rows = match st.store.list_https_routes().await {
-        Ok(r) => r,
-        Err(e) => return map_store_err(e),
-    };
+    AuthSession(_session): AuthSession,
+) -> Result<Response, WebError> {
+    let rows = st.store.list_https_routes().await?;
     let out: Vec<HttpsRouteApiDto> = rows
         .into_iter()
         .map(|r| {
@@ -634,144 +585,109 @@ pub async fn api_list_https_routes(
             }
         })
         .collect();
-    Json(out).into_response()
+    Ok(Json(out).into_response())
 }
 
 pub async fn api_create_https_route(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Json(req): Json<HttpsRouteReq>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    match st
+) -> Result<Response, WebError> {
+    let row = st
         .https_proxy
         .add_route_live(&st.store, req.into(), &session.username)
-        .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "id": row.id, "hostname": row.hostname })),
-        )
-            .into_response(),
-        Err(e) => map_manage_err(e),
-    }
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "id": row.id, "hostname": row.hostname })),
+    )
+        .into_response())
 }
 
 pub async fn api_update_https_route(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Path(id): Path<String>,
     Json(req): Json<HttpsRouteReq>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    match st
+) -> Result<Response, WebError> {
+    let row = st
         .https_proxy
         .update_route_live(&st.store, &id, req.into(), &session.username)
-        .await
-    {
-        Ok(row) => Json(serde_json::json!({
-            "id": row.id,
-            "hostname": row.hostname,
-            "enabled": row.enabled,
-        }))
-        .into_response(),
-        Err(e) => map_manage_err(e),
-    }
+        .await?;
+    Ok(Json(serde_json::json!({
+        "id": row.id,
+        "hostname": row.hostname,
+        "enabled": row.enabled,
+    }))
+    .into_response())
 }
 
 pub async fn api_toggle_https_route(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Path(id): Path<String>,
     Json(req): Json<ToggleReq>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    match st
+) -> Result<Response, WebError> {
+    let row = st
         .https_proxy
         .toggle_route_live(&st.store, &id, req.enabled, &session.username)
-        .await
-    {
-        Ok(row) => {
-            Json(serde_json::json!({ "id": row.id, "enabled": row.enabled })).into_response()
-        }
-        Err(e) => map_manage_err(e),
-    }
+        .await?;
+    Ok(Json(serde_json::json!({ "id": row.id, "enabled": row.enabled })).into_response())
 }
 
 pub async fn api_delete_https_route(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Path(id): Path<String>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    match st
-        .https_proxy
+) -> Result<Response, WebError> {
+    st.https_proxy
         .delete_route_live(&st.store, &id, &session.username)
-        .await
-    {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => map_manage_err(e),
-    }
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })).into_response())
 }
 
-pub async fn api_audit(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = authenticate_api(&st, &headers, false) {
-        return e.into_response();
-    }
-    match st.store.list_audit(200).await {
-        Ok(rows) => Json(rows).into_response(),
-        Err(e) => map_store_err(e),
-    }
+// ============================================================================
+// Audit & Settings API
+// ============================================================================
+
+pub async fn api_audit(
+    State(st): State<Arc<AppState>>,
+    AuthSession(_session): AuthSession,
+) -> Result<Response, WebError> {
+    let rows = st.store.list_audit(200).await?;
+    Ok(Json(rows).into_response())
 }
 
-pub async fn api_get_settings(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = authenticate_api(&st, &headers, false) {
-        return e.into_response();
-    }
+pub async fn api_get_settings(
+    State(st): State<Arc<AppState>>,
+    AuthSession(_session): AuthSession,
+) -> Response {
     let (allow, deny) = effective_port_specs(&st).await;
     Json(PortSettingsDto { allow, deny }).into_response()
 }
 
 pub async fn api_update_settings(
     State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
+    CsrfSession(session): CsrfSession,
     Json(req): Json<PortSettingsDto>,
-) -> Response {
-    let session = match authenticate_api(&st, &headers, true) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    if let Err(e) = PortPolicy::from_specs(&req.allow, &req.deny, runtime_reserved_ports(&st)) {
-        return json_error(StatusCode::BAD_REQUEST, e.to_string());
-    }
+) -> Result<Response, WebError> {
+    PortPolicy::from_specs(&req.allow, &req.deny, runtime_reserved_ports(&st))
+        .map_err(|e| WebError::bad_request(e.to_string()))?;
     let json = serde_json::to_string(&req).unwrap_or_else(|_| "{}".into());
-    if let Err(e) = st
-        .store
+    st.store
         .set_setting("ports".into(), json, session.username)
-        .await
-    {
-        return map_store_err(e);
-    }
-    Json(req).into_response()
+        .await?;
+    Ok(Json(req).into_response())
 }
 
-pub async fn api_events(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(e) = authenticate_api(&st, &headers, false) {
-        return e.into_response();
-    }
+// ============================================================================
+// Server-Sent Events (Real-Time Telemetry Stream)
+// ============================================================================
 
+pub async fn api_events(
+    State(st): State<Arc<AppState>>,
+    AuthSession(_session): AuthSession,
+) -> Response {
     let rx = st.registry.events.subscribe();
     let event_stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
         Ok(ev) => {
@@ -804,27 +720,4 @@ pub async fn api_events(State(st): State<Arc<AppState>>, headers: HeaderMap) -> 
         HeaderValue::from_static("no"),
     );
     resp
-}
-
-fn json_error(code: StatusCode, msg: impl Into<String>) -> Response {
-    (code, Json(serde_json::json!({ "error": msg.into() }))).into_response()
-}
-
-fn map_store_err(e: StoreError) -> Response {
-    let (code, msg) = match e {
-        StoreError::NotFound(m) => (StatusCode::NOT_FOUND, m),
-        StoreError::Conflict(m) => (StatusCode::CONFLICT, m),
-        other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
-    };
-    json_error(code, msg)
-}
-
-fn map_manage_err(e: ManageError) -> Response {
-    let (code, msg) = match e {
-        ManageError::Validation(m) | ManageError::Policy(m) => (StatusCode::BAD_REQUEST, m),
-        ManageError::Conflict(m) | ManageError::Bind(m) => (StatusCode::CONFLICT, m),
-        ManageError::NotFound(m) => (StatusCode::NOT_FOUND, m),
-        ManageError::Store(se) => return map_store_err(se),
-    };
-    json_error(code, msg)
 }

@@ -1,18 +1,22 @@
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::Json;
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Redirect;
 use dashmap::DashMap;
 use ipnet::IpNet;
 use rand::RngCore;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 use crate::common::canonicalize_ip;
 use crate::common::cidr::net_contains;
 use crate::server::web::AppState;
+use crate::server::web::error::WebError;
 
 const MAX_SESSIONS: usize = 64;
 const MAX_LOGIN_RATE_ENTRIES: usize = 4096;
@@ -30,24 +34,40 @@ pub struct AdminSession {
     pub last_seen: Instant,
 }
 
-#[derive(Default)]
 pub struct SessionStore {
     sessions: DashMap<String, AdminSession>,
+    started_at: Instant,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self {
+            sessions: DashMap::new(),
+            started_at: Instant::now(),
+        }
+    }
 }
 
 impl SessionStore {
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.prune_expired();
+        self.sessions.len()
+    }
+
     pub fn create(&self, username: &str) -> AdminSession {
         self.prune_expired();
-        if self.sessions.len() >= MAX_SESSIONS {
-            // Evict oldest session by last_seen
-            if let Some(oldest_id) = self
+        if self.sessions.len() >= MAX_SESSIONS
+            && let Some(oldest_id) = self
                 .sessions
                 .iter()
                 .min_by_key(|e| e.value().last_seen)
                 .map(|e| e.key().clone())
-            {
-                self.sessions.remove(&oldest_id);
-            }
+        {
+            self.sessions.remove(&oldest_id);
         }
         let mut sid_bytes = [0u8; 32];
         let mut csrf_bytes = [0u8; 16];
@@ -102,6 +122,58 @@ impl SessionStore {
         for id in expired {
             self.sessions.remove(&id);
         }
+    }
+}
+
+/// Axum extractor for authenticated read-only API requests (validates session cookie).
+pub struct AuthSession(pub AdminSession);
+
+impl FromRequestParts<Arc<AppState>> for AuthSession {
+    type Rejection = WebError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let sid = extract_cookie(&parts.headers, SESSION_COOKIE_NAME)
+            .ok_or_else(|| WebError::unauthorized("authentication required"))?;
+        let session = state
+            .sessions
+            .get_and_touch(&sid)
+            .ok_or_else(|| WebError::unauthorized("session expired"))?;
+        Ok(Self(session))
+    }
+}
+
+/// Axum extractor for authenticated mutating API requests (validates session + CSRF token).
+pub struct CsrfSession(pub AdminSession);
+
+impl FromRequestParts<Arc<AppState>> for CsrfSession {
+    type Rejection = WebError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthSession(session) = AuthSession::from_request_parts(parts, state).await?;
+        if !check_csrf(&parts.headers, &session) {
+            return Err(WebError::forbidden("invalid or missing CSRF token"));
+        }
+        Ok(Self(session))
+    }
+}
+
+/// Axum extractor for authenticated server-rendered HTML pages (redirects to `/login`).
+pub struct PageSession(pub AdminSession);
+
+impl FromRequestParts<Arc<AppState>> for PageSession {
+    type Rejection = Redirect;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        authenticate_page(state, &parts.headers).map(Self)
     }
 }
 
@@ -235,8 +307,6 @@ pub fn extract_client_ip(
     }
 
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        // Walk right-to-left and pick the first hop that is not itself a trusted proxy
-        // so clients cannot spoof earlier entries in X-Forwarded-For.
         for raw_hop in xff.rsplit(',') {
             if let Ok(parsed) = raw_hop.trim().parse::<IpAddr>() {
                 let candidate = canonicalize_ip(parsed);
@@ -313,6 +383,7 @@ mod tests {
     fn cookie_extraction_and_csrf_verification() {
         let store = SessionStore::default();
         let session = store.create("admin");
+        assert_eq!(store.active_count(), 1);
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -374,17 +445,14 @@ mod tests {
             HeaderValue::from_static("1.2.3.4, 203.0.113.55, 127.0.0.1"),
         );
 
-        // Disabled -> always peer IP
         assert_eq!(
             extract_client_ip(loopback, &headers, false, &trusted),
             loopback
         );
-        // Untrusted direct peer -> ignore spoofed XFF
         assert_eq!(
             extract_client_ip(untrusted_peer, &headers, true, &trusted),
             untrusted_peer
         );
-        // Trusted proxy -> rightmost non-trusted hop (203.0.113.55, not spoofed 1.2.3.4)
         assert_eq!(
             extract_client_ip(loopback, &headers, true, &trusted),
             "203.0.113.55".parse::<IpAddr>().unwrap()

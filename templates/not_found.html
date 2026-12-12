@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}404 Not Found — PortLink{% endblock %}
+{% block breadcrumb %}404{% endblock %}
+{% block content %}
+<div class="glass-panel not-found-panel">
+  <div class="nf-code mono">404</div>
+  <h1>Route Not Mapped</h1>
+  <p class="muted">The requested control-plane path does not exist on this PortLink node.</p>
+  <div class="form-actions form-actions-center">
+    <a class="btn btn-primary" href="/">Return to Mission Control</a>
+  </div>
+</div>
+{% endblock %}
+{% block auth_content %}
+<div class="auth-card glass-panel not-found-panel">
+  <div class="nf-code mono">404</div>
+  <h1>Route Not Mapped</h1>
+  <p class="muted">The requested page was not found.</p>
+  <div class="form-actions form-actions-center">
+    <a class="btn btn-primary" href="/login">Go to Sign In</a>
+  </div>
+</div>
+{% endblock %}

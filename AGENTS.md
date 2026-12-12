@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-PortLink is a Rust 2024 reverse TCP/UDP forwarder. The server is supported on Linux; the client is supported on Linux and Windows. Entry points are `src/lib.rs` and `src/main.rs`. Shared utilities, protocol code, and transports live in `src/common/`, `src/proto/`, and `src/transport/`; feature-gated client and server modules live in `src/client/` and `src/server/` (with the embedded web console split across `src/server/web/{api,assets,auth,metrics,pages,routes,views}.rs`). Integration tests are in `tests/`. Database migrations are in `migrations/`, Askama templates in `templates/`, embedded UI assets in `static/`, starter configs in `examples/`, and the architecture roadmap in `portlink-plan.md`.
+PortLink is a Rust 2024 reverse TCP/UDP forwarder. The server is supported on Linux; the client is supported on Linux and Windows. Entry points are `src/lib.rs` and `src/main.rs`. Shared utilities, protocol code, and transports live in `src/common/`, `src/proto/`, and `src/transport/`; feature-gated client and server modules live in `src/client/` and `src/server/` (with the embedded web console split across `src/server/web/{api,assets,auth,error,metrics,pages,routes,views}.rs`). Integration tests are in `tests/`. Database migrations are in `migrations/`, Askama templates in `templates/`, embedded UI assets in `static/`, starter configs in `examples/`, and the architecture roadmap in `portlink-plan.md`.
 
 ## Build, Test, and Development Commands
 

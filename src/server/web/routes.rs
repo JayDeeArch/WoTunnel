@@ -1,20 +1,45 @@
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderValue, Request, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Uri, header};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use std::sync::Arc;
 
+use crate::server::web::error::WebError;
 use crate::server::web::{AppState, api, assets, metrics, pages};
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .merge(ops_router())
+        .merge(assets_router())
+        .merge(pages_router())
+        .nest("/api/v1", api_router())
+        .fallback(fallback_handler)
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers,
+        ))
+        .with_state(state)
+}
+
+fn ops_router() -> Router<Arc<AppState>> {
+    Router::new()
         .route("/healthz", get(metrics::healthz))
         .route("/readyz", get(metrics::readyz))
         .route("/metrics", get(metrics::metrics))
+}
+
+fn assets_router() -> Router<Arc<AppState>> {
+    Router::new()
         .route("/assets/app.css", get(assets::app_css))
         .route("/assets/app.js", get(assets::app_js))
+        .route("/assets/favicon.svg", get(assets::favicon_svg))
+}
+
+fn pages_router() -> Router<Arc<AppState>> {
+    Router::new()
         .route("/login", get(pages::page_login))
         .route("/", get(pages::page_dashboard))
         .route("/clients", get(pages::page_clients))
@@ -22,58 +47,68 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/https", get(pages::page_https))
         .route("/audit", get(pages::page_audit))
         .route("/settings", get(pages::page_settings))
-        .route("/api/v1/auth/login", post(api::api_login))
-        .route("/api/v1/auth/logout", post(api::api_logout))
-        .route("/api/v1/auth/password", post(api::api_change_password))
-        .route("/api/v1/dashboard", get(api::api_dashboard))
+}
+
+fn api_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/auth/login", post(api::api_login))
+        .route("/auth/logout", post(api::api_logout))
+        .route("/auth/me", get(api::api_me))
+        .route("/auth/password", post(api::api_change_password))
+        .route("/dashboard", get(api::api_dashboard))
+        .route("/snapshot", get(api::api_snapshot))
         .route(
-            "/api/v1/clients",
+            "/clients",
             get(api::api_list_clients).post(api::api_create_client),
         )
         .route(
-            "/api/v1/clients/{id}",
+            "/clients/{id}",
             patch(api::api_update_client).delete(api::api_delete_client),
         )
+        .route("/clients/{id}/rotate-token", post(api::api_rotate_token))
         .route(
-            "/api/v1/clients/{id}/rotate-token",
-            post(api::api_rotate_token),
-        )
-        .route(
-            "/api/v1/forwards",
+            "/forwards",
             get(api::api_list_forwards).post(api::api_create_forward),
         )
         .route(
-            "/api/v1/forwards/{id}",
+            "/forwards/{id}",
             patch(api::api_update_forward).delete(api::api_delete_forward),
         )
+        .route("/forwards/{id}/toggle", post(api::api_toggle_forward))
         .route(
-            "/api/v1/forwards/{id}/toggle",
-            post(api::api_toggle_forward),
-        )
-        .route(
-            "/api/v1/https-routes",
+            "/https-routes",
             get(api::api_list_https_routes).post(api::api_create_https_route),
         )
         .route(
-            "/api/v1/https-routes/{id}",
+            "/https-routes/{id}",
             patch(api::api_update_https_route).delete(api::api_delete_https_route),
         )
         .route(
-            "/api/v1/https-routes/{id}/toggle",
+            "/https-routes/{id}/toggle",
             post(api::api_toggle_https_route),
         )
-        .route("/api/v1/audit", get(api::api_audit))
+        .route("/audit", get(api::api_audit))
         .route(
-            "/api/v1/settings",
+            "/settings",
             get(api::api_get_settings).patch(api::api_update_settings),
         )
-        .route("/api/v1/events", get(api::api_events))
-        .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            security_headers,
-        ))
-        .with_state(state)
+        .route("/events", get(api::api_events))
+        .fallback(api_not_found)
+}
+
+async fn api_not_found(uri: Uri) -> WebError {
+    WebError::not_found(format!("unknown endpoint: /api/v1{}", uri.path()))
+}
+
+async fn fallback_handler(
+    State(st): State<Arc<AppState>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if uri.path().starts_with("/api/") {
+        return WebError::not_found(format!("unknown endpoint: {}", uri.path())).into_response();
+    }
+    pages::page_not_found(State(st), headers).await
 }
 
 async fn security_headers(
@@ -93,12 +128,18 @@ async fn security_headers(
         HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
     headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
         ),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     if st.config.web.behind_tls_proxy {
         headers.insert(
             header::STRICT_TRANSPORT_SECURITY,

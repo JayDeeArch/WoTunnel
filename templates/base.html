@@ -3,72 +3,170 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="csrf-token" content="{{ csrf_token }}">
+  <meta name="csrf-token" content="{{ shell.csrf_token }}">
+  <meta name="page-name" content="{{ shell.active_nav }}">
   <title>{% block title %}PortLink{% endblock %}</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%236366f1'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M9 16h14M18 10l6 6-6 6M14 22l-6-6 6-6' stroke='%23fff' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="stylesheet" href="/assets/app.css">
 </head>
-<body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <a class="brand" href="/">
-        <span class="brand-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M5 12h14"/>
-            <path d="m13 6 6 6-6 6"/>
-            <path d="m11 18-6-6 6-6"/>
-          </svg>
-        </span>
-        <span>PortLink</span>
-      </a>
-      {% if logged_in %}
-      <nav class="nav-links" aria-label="Primary">
-        <a href="/" class="nav-link {% if active_nav == "dashboard" %}active{% endif %}">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
-          <span>Dashboard</span>
-        </a>
-        <a href="/clients" class="nav-link {% if active_nav == "clients" %}active{% endif %}">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/><path d="M6 8h.01M6 17h.01"/></svg>
-          <span>Clients</span>
-        </a>
-        <a href="/forwards" class="nav-link {% if active_nav == "forwards" %}active{% endif %}">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3"/><path d="m15 9 6-6"/></svg>
-          <span>Forwards</span>
-        </a>
-        <a href="/https" class="nav-link {% if active_nav == "https" %}active{% endif %}">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-          <span>HTTPS Proxy</span>
-        </a>
-        <a href="/audit" class="nav-link {% if active_nav == "audit" %}active{% endif %}">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
-          <span>Audit</span>
-        </a>
-        <a href="/settings" class="nav-link {% if active_nav == "settings" %}active{% endif %}">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          <span>Settings</span>
-        </a>
-      </nav>
-      {% endif %}
-      <div class="topbar-actions">
-        <button id="theme-toggle" type="button" class="ghost icon-only" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
-        </button>
-        {% if logged_in %}
-        <button id="logout-btn" type="button" class="secondary sm">Logout</button>
-        {% endif %}
-      </div>
-    </div>
-  </header>
+<body data-page="{{ shell.active_nav }}" class="{% if shell.logged_in %}has-shell{% else %}is-auth-page{% endif %}">
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="bg-aurora" aria-hidden="true"></div>
 
-  <main class="container">
-    {% block content %}{% endblock %}
+  {% if shell.logged_in %}
+  <div class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+    <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-brand">
+        <a class="brand" href="/">
+          <span class="brand-orb" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 12h14"/>
+              <path d="m13 6 6 6-6 6"/>
+              <path d="m11 18-6-6 6-6"/>
+            </svg>
+          </span>
+          <span class="brand-text">
+            <span class="brand-name">PortLink</span>
+            <span class="brand-tag">MESH CORE v{{ shell.version }}</span>
+          </span>
+        </a>
+        <button id="sidebar-close" type="button" class="ghost icon-only mobile-only" aria-label="Close navigation">&times;</button>
+      </div>
+
+      <div class="nav-group">
+        <div class="nav-group-label">Control Plane</div>
+        <a href="/" class="nav-item {% if shell.active_nav == "dashboard" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span class="nav-label">Overview</span>
+        </a>
+        <a href="/clients" class="nav-item {% if shell.active_nav == "clients" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="7" rx="2"/><rect x="2" y="13" width="20" height="7" rx="2"/><path d="M6 7.5h.01M6 16.5h.01"/></svg>
+          <span class="nav-label">Clients</span>
+          <span id="nav-clients-count" class="nav-pill">{{ shell.clients_online }}/{{ shell.clients_total }}</span>
+        </a>
+        <a href="/forwards" class="nav-item {% if shell.active_nav == "forwards" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3"/><path d="m15 9 6-6"/></svg>
+          <span class="nav-label">Forwards</span>
+          <span id="nav-forwards-count" class="nav-pill">{{ shell.forwards_active }}/{{ shell.forwards_total }}</span>
+        </a>
+        <a href="/https" class="nav-item {% if shell.active_nav == "https" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span class="nav-label">HTTPS Proxy</span>
+          <span id="nav-https-count" class="nav-pill">{{ shell.https_routes_active }}/{{ shell.https_routes_total }}</span>
+        </a>
+      </div>
+
+      <div class="nav-group">
+        <div class="nav-group-label">System</div>
+        <a href="/audit" class="nav-item {% if shell.active_nav == "audit" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
+          <span class="nav-label">Audit Log</span>
+        </a>
+        <a href="/settings" class="nav-item {% if shell.active_nav == "settings" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="nav-label">Settings</span>
+        </a>
+      </div>
+
+      <div class="sidebar-dock">
+        <div class="dock-row">
+          <span id="sse-indicator" class="status-chip chip-ok"><span class="pulse-dot"></span>Live Telemetry</span>
+        </div>
+        <div class="dock-meta">
+          <div class="dock-stat">
+            <span class="dock-key">CTRL</span>
+            <span class="mono">:{{ shell.control_port }}</span>
+          </div>
+          <div class="dock-stat">
+            <span class="dock-key">HTTPS</span>
+            <span class="mono">{% if shell.https_proxy_enabled %}ON{% else %}OFF{% endif %}</span>
+          </div>
+          <div class="dock-stat">
+            <span class="dock-key">UP</span>
+            <span id="nav-uptime" class="mono">{{ shell.uptime_human }}</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="command-bar">
+        <div class="command-left">
+          <button id="sidebar-open" type="button" class="ghost icon-only mobile-only" aria-label="Open navigation">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+          </button>
+          <div class="breadcrumb">
+            <span class="crumb-root">PortLink</span>
+            <span class="crumb-sep">/</span>
+            <span class="crumb-current">{% block breadcrumb %}Overview{% endblock %}</span>
+          </div>
+        </div>
+
+        <div class="command-center">
+          <button id="cmd-trigger" type="button" class="cmd-search-btn" aria-label="Open command palette">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+            <span>Jump to page, node, or action...</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+        </div>
+
+        <div class="command-right">
+          <button id="theme-toggle" type="button" class="ghost icon-only" title="Toggle theme" aria-label="Toggle theme">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          </button>
+          <span class="user-chip" title="Signed in administrator">
+            <span class="user-avatar" aria-hidden="true">{{ shell.username }}</span>
+          </span>
+          <button id="logout-btn" type="button" class="secondary sm">Sign out</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  </div>
+
+  <dialog id="cmd-palette" class="modal modal-palette">
+    <div class="palette-head">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      <input id="cmd-input" type="search" placeholder="Type a command, client name, port, or domain..." autocomplete="off">
+      <kbd>ESC</kbd>
+    </div>
+    <div id="cmd-list" class="palette-list" role="listbox"></div>
+    <div class="palette-foot">
+      <span><kbd>&uarr;</kbd><kbd>&darr;</kbd> Navigate</span>
+      <span><kbd>Enter</kbd> Run</span>
+      <span><kbd>Ctrl K</kbd> Toggle</span>
+    </div>
+  </dialog>
+  {% else %}
+  <div class="auth-topbar">
+    <a class="brand" href="/">
+      <span class="brand-orb" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 12h14"/>
+          <path d="m13 6 6 6-6 6"/>
+          <path d="m11 18-6-6 6-6"/>
+        </svg>
+      </span>
+      <span class="brand-name">PortLink</span>
+    </a>
+    <button id="theme-toggle" type="button" class="ghost icon-only" title="Toggle theme" aria-label="Toggle theme">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+    </button>
+  </div>
+  <main class="auth-stage">
+    {% block auth_content %}{% endblock %}
   </main>
+  {% endif %}
 
   <dialog id="confirm-modal" class="modal">
     <form method="dialog">
       <div class="modal-header">
         <h3 id="confirm-title" class="modal-title">Confirm Action</h3>
-        <button type="button" class="ghost sm" data-close-modal aria-label="Close">&times;</button>
+        <button type="button" class="ghost icon-only" data-close-modal aria-label="Close">&times;</button>
       </div>
       <div class="modal-body">
         <p id="confirm-message" class="muted"></p>

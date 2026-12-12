@@ -1,44 +1,48 @@
 {% extends "base.html" %}
 {% block title %}Audit Log — PortLink{% endblock %}
+{% block breadcrumb %}Audit Log{% endblock %}
 {% block content %}
 <div class="page-header">
   <div>
     <h1 class="page-title">Audit Log</h1>
-    <p class="page-subtitle">Most recent 200 administrative mutations persisted in SQLite</p>
+    <p class="page-subtitle">Immutable trail of the most recent 200 administrative mutations persisted in SQLite</p>
+  </div>
+  <div class="header-actions">
+    <button id="export-audit-btn" type="button" class="secondary sm">Export JSON</button>
   </div>
 </div>
 
-<div class="card">
+<section class="glass-panel">
   <div class="card-head">
-    <h2 class="card-title">Activity History ({{ entries.len() }})</h2>
+    <h2 class="card-title">Activity Timeline ({{ entries.len() }})</h2>
     <div class="toolbar">
       <input id="audit-search" type="search" placeholder="Search actor, action, target, details...">
-      <select id="audit-category-filter" aria-label="Filter by category">
-        <option value="all">All Categories</option>
-        <option value="client">Client</option>
-        <option value="forward">Forward</option>
-        <option value="https_route">HTTPS Proxy</option>
-        <option value="admin">Admin</option>
-        <option value="settings">Settings</option>
-      </select>
+      <div class="pill-tabs" role="group" aria-label="Filter category">
+        <button type="button" class="pill-tab active" data-audit-cat="all">All</button>
+        <button type="button" class="pill-tab" data-audit-cat="client">Client</button>
+        <button type="button" class="pill-tab" data-audit-cat="forward">Forward</button>
+        <button type="button" class="pill-tab" data-audit-cat="https_route">HTTPS</button>
+        <button type="button" class="pill-tab" data-audit-cat="admin">Admin</button>
+        <button type="button" class="pill-tab" data-audit-cat="settings">Settings</button>
+      </div>
     </div>
   </div>
 
   {% if entries.is_empty() %}
   <div class="empty-state">
     <p class="empty-state-title">No audit entries recorded</p>
-    <p class="empty-state-desc">Client, forward, password, and policy changes will appear here automatically.</p>
+    <p class="empty-state-desc">Client registrations, forward changes, HTTPS route edits, and security events appear here automatically.</p>
   </div>
   {% else %}
   <div class="table-wrap">
     <table id="audit-table">
       <thead>
         <tr>
-          <th>Timestamp</th>
+          <th>Timestamp (UTC)</th>
           <th>Actor</th>
           <th>Action</th>
-          <th>Target</th>
-          <th>Details</th>
+          <th>Target ID</th>
+          <th>Payload</th>
         </tr>
       </thead>
       <tbody>
@@ -46,27 +50,39 @@
         <tr
           data-search="{{ row.ts_human }} {{ row.actor }} {{ row.action }} {{ row.target_id }} {{ row.detail_json }}"
           data-category="{{ row.action_category }}"
+          data-ts="{{ row.ts }}"
+          data-actor="{{ row.actor }}"
+          data-action="{{ row.action }}"
+          data-target="{{ row.target_id }}"
+          data-detail="{{ row.detail_json }}"
         >
           <td class="mono small muted" title="Unix epoch: {{ row.ts }}">{{ row.ts_human }}</td>
-          <td>{{ row.actor }}</td>
+          <td class="cell-title">{{ row.actor }}</td>
           <td>
             {% if row.action_category == "client" %}
-              <span class="badge b-accent">{{ row.action }}</span>
+              <span class="status-chip chip-accent">{{ row.action }}</span>
             {% else if row.action_category == "forward" %}
-              <span class="badge b-ok">{{ row.action }}</span>
+              <span class="status-chip chip-ok">{{ row.action }}</span>
+            {% else if row.action_category == "https_route" %}
+              <span class="status-chip chip-violet">{{ row.action }}</span>
             {% else if row.action_category == "admin" %}
-              <span class="badge b-warn">{{ row.action }}</span>
+              <span class="status-chip chip-warn">{{ row.action }}</span>
             {% else %}
-              <span class="badge b-purple">{{ row.action }}</span>
+              <span class="status-chip chip-muted">{{ row.action }}</span>
             {% endif %}
           </td>
           <td>{% if !row.target_id.is_empty() %}<code>{{ row.target_id }}</code>{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
-          <td><code class="detail-json" title="{{ row.detail_json }}">{{ row.detail_json }}</code></td>
+          <td>
+            <div class="cell-actions">
+              <code class="detail-json" title="{{ row.detail_json }}">{{ row.detail_json }}</code>
+              <button type="button" class="ghost xs" data-copy-text="{{ row.detail_json }}" data-copy-label="Audit payload copied">Copy</button>
+            </div>
+          </td>
         </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
   {% endif %}
-</div>
+</section>
 {% endblock %}

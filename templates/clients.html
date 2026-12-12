@@ -1,124 +1,185 @@
 {% extends "base.html" %}
 {% block title %}Clients — PortLink{% endblock %}
+{% block breadcrumb %}Clients{% endblock %}
 {% block content %}
 <div class="page-header">
   <div>
-    <h1 class="page-title">Clients</h1>
-    <p class="page-subtitle">Provision reverse-tunnel connectors, rotate credentials, and monitor connectivity</p>
+    <h1 class="page-title">Client Nodes</h1>
+    <p class="page-subtitle">Provision reverse-tunnel connectors, manage credentials, and monitor live RTT latency</p>
+  </div>
+  <div class="header-actions">
+    <span class="status-chip chip-ok" id="clients-online-chip">{{ shell.clients_online }} / {{ shell.clients_total }} online</span>
   </div>
 </div>
 
-<div class="card">
+<section class="glass-panel quick-create-panel">
   <div class="card-head">
     <div>
-      <h2 class="card-title">Register New Client</h2>
-      <p class="card-desc">A high-entropy token is generated once and stored only as a SHA-256 hash on the server</p>
+      <h2 class="card-title">Quick Register Node</h2>
+      <p class="card-desc">Generates a high-entropy token (stored only as a SHA-256 hash) and a ready-to-run <code>client.toml</code></p>
     </div>
   </div>
   <form id="create-client-form" class="form-inline">
     <div class="field field-grow">
-      <label for="client-name">Client Name</label>
-      <input id="client-name" placeholder="home-server" required>
+      <label for="client-name">Node Name</label>
+      <input id="client-name" placeholder="e.g. home-nas, office-gpu, zima-server" required>
     </div>
-    <button type="submit">Create Client</button>
+    <button type="submit" class="btn-primary">+ Generate Node &amp; Token</button>
   </form>
 
-  <div id="token-box" class="token-panel is-hidden">
-    <div class="token-panel-head">
-      <span id="token-panel-title" class="badge b-ok">Client created — copy this config now (shown once):</span>
+  <div id="token-box" class="vault-panel is-hidden">
+    <div class="vault-head">
+      <div>
+        <span id="token-panel-title" class="status-chip chip-ok">Credential Vault — shown once</span>
+        <p class="card-desc">Save this configuration now; the server cannot recover the raw token once dismissed.</p>
+      </div>
       <div class="cell-actions">
+        <button type="button" class="btn-primary sm" id="download-toml-btn">Download client.toml</button>
         <button type="button" class="secondary sm" data-copy-target="token-snippet" data-copy-label="client.toml copied">Copy TOML</button>
-        <button id="copy-raw-token-btn" type="button" class="secondary sm">Copy Token</button>
+        <button id="copy-raw-token-btn" type="button" class="secondary sm">Copy Raw Token</button>
         <button id="dismiss-token-btn" type="button" class="ghost sm">Dismiss</button>
       </div>
     </div>
-    <pre id="token-snippet"></pre>
+    <pre id="token-snippet" class="code-block"></pre>
+    <div class="vault-commands">
+      <div class="cmd-box">
+        <div class="cmd-box-head">
+          <span>Linux / macOS Quick Launch</span>
+          <button type="button" class="ghost sm" data-copy-target="cmd-unix" data-copy-label="Command copied">Copy</button>
+        </div>
+        <code id="cmd-unix">portlink client check --config client.toml &amp;&amp; portlink client --config client.toml</code>
+      </div>
+      <div class="cmd-box">
+        <div class="cmd-box-head">
+          <span>Windows PowerShell Quick Launch</span>
+          <button type="button" class="ghost sm" data-copy-target="cmd-win" data-copy-label="Command copied">Copy</button>
+        </div>
+        <code id="cmd-win">.\portlink.exe client check --config .\client.toml; .\portlink.exe client --config .\client.toml</code>
+      </div>
+    </div>
   </div>
   <div id="client-msg" class="msg"></div>
-</div>
+</section>
 
-<div class="card">
+<section class="glass-panel">
   <div class="card-head">
-    <h2 class="card-title">Registered Clients ({{ clients.len() }})</h2>
+    <div>
+      <h2 class="card-title">Registered Nodes (<span id="clients-count-title">{{ clients.len() }}</span>)</h2>
+      <p class="card-desc">Control endpoint: <code>{{ control_addr }}</code></p>
+    </div>
     <div class="toolbar">
-      <input id="client-search" type="search" placeholder="Filter clients by name, ID, or IP...">
+      <input id="client-search" type="search" placeholder="Filter by name, ID, IP, OS...">
+      <div class="pill-tabs" role="group" aria-label="Filter client status">
+        <button type="button" class="pill-tab active" data-client-filter="all">All</button>
+        <button type="button" class="pill-tab" data-client-filter="online">Online</button>
+        <button type="button" class="pill-tab" data-client-filter="offline">Offline</button>
+        <button type="button" class="pill-tab" data-client-filter="disabled">Disabled</button>
+      </div>
     </div>
   </div>
 
-  {% if clients.is_empty() %}
-  <div class="empty-state">
-    <p class="empty-state-title">No registered clients</p>
-    <p class="empty-state-desc">Register your first client above to generate a <code>client.toml</code> configuration.</p>
+  <div id="clients-table-container">
+    {% if clients.is_empty() %}
+    <div class="empty-state">
+      <p class="empty-state-title">No registered client nodes</p>
+      <p class="empty-state-desc">Enter a node name above to generate your first <code>client.toml</code> credential bundle.</p>
+    </div>
+    {% else %}
+    <div class="table-wrap">
+      <table id="clients-table">
+        <thead>
+          <tr>
+            <th>Node</th>
+            <th>Status</th>
+            <th>Latency</th>
+            <th>Routes</th>
+            <th>Agent &amp; IP</th>
+            <th>Traffic</th>
+            <th>Enabled</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for c in clients %}
+          <tr
+            data-search="{{ c.name }} {{ c.id }} {{ c.last_ip }} {{ c.version }} {{ c.os }}"
+            data-state="{% if !c.enabled %}disabled{% else if c.online %}online{% else %}offline{% endif %}"
+          >
+            <td>
+              <div class="cell-stack">
+                <span class="cell-title">{{ c.name }}</span>
+                <span class="cell-sub">
+                  <code>{{ c.id }}</code>
+                  <button type="button" class="ghost xs" data-copy-text="{{ c.id }}" data-copy-label="Client ID copied">Copy ID</button>
+                </span>
+              </div>
+            </td>
+            <td>
+              {% if !c.enabled %}
+                <span class="status-chip chip-muted"><span class="dot"></span>Disabled</span>
+              {% else if c.online %}
+                <span class="status-chip chip-ok"><span class="pulse-dot"></span>Online</span>
+              {% else %}
+                <span class="status-chip chip-warn"><span class="dot"></span>Offline</span>
+              {% endif %}
+            </td>
+            <td class="mono">{% if c.online %}{{ c.rtt_ms }} ms{% else %}&mdash;{% endif %}</td>
+            <td class="mono small">
+              <span>{{ c.forwards_count }} fwd</span>
+              {% if c.https_routes_count > 0 %}<span class="muted"> &middot; {{ c.https_routes_count }} https</span>{% endif %}
+            </td>
+            <td>
+              <div class="cell-stack">
+                <span class="mono small">{{ c.last_ip }}</span>
+                <span class="cell-sub mono">{{ c.version }} &middot; {{ c.os }} &middot; {{ c.last_seen_human }}</span>
+              </div>
+            </td>
+            <td class="mono small muted">{{ c.rx_human }} / {{ c.tx_human }}</td>
+            <td>
+              <button
+                type="button"
+                role="switch"
+                aria-checked="{{ c.enabled }}"
+                aria-label="Toggle client {{ c.name }}"
+                class="toggle-switch {% if c.enabled %}is-on{% endif %}"
+                data-client-action="toggle"
+                data-id="{{ c.id }}"
+                data-name="{{ c.name }}"
+                data-enabled="{{ !c.enabled }}"
+              ><span class="toggle-knob"></span></button>
+            </td>
+            <td>
+              <div class="cell-actions">
+                <button type="button" class="secondary sm" data-client-action="rename" data-id="{{ c.id }}" data-name="{{ c.name }}">Rename</button>
+                <button type="button" class="secondary sm" data-client-action="rotate" data-id="{{ c.id }}" data-name="{{ c.name }}">Rotate Key</button>
+                <button type="button" class="danger sm" data-client-action="delete" data-id="{{ c.id }}" data-name="{{ c.name }}">Delete</button>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
   </div>
-  {% else %}
-  <div class="table-wrap">
-    <table id="clients-table">
-      <thead>
-        <tr>
-          <th>Client</th>
-          <th>Status</th>
-          <th>RTT</th>
-          <th>Version / IP</th>
-          <th>Last Seen</th>
-          <th>Actions</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for c in clients %}
-        <tr data-search="{{ c.name }} {{ c.id }} {{ c.last_ip }} {{ c.version }}">
-          <td>
-            <div class="cell-stack">
-              <span class="cell-title">{{ c.name }}</span>
-              <span class="cell-sub">
-                <code>{{ c.id }}</code>
-                <button type="button" class="ghost sm" data-copy-text="{{ c.id }}" data-copy-label="Client ID copied">Copy ID</button>
-              </span>
-            </div>
-          </td>
-          <td>
-            {% if !c.enabled %}
-              <span class="badge b-muted"><span class="dot"></span>Disabled</span>
-            {% else if c.online %}
-              <span class="badge b-ok"><span class="dot pulse"></span>Online</span>
-            {% else %}
-              <span class="badge b-warn"><span class="dot"></span>Offline</span>
-            {% endif %}
-          </td>
-          <td class="mono">{% if c.online %}{{ c.rtt_ms }} ms{% else %}&mdash;{% endif %}</td>
-          <td class="mono small">{{ c.version }} / {{ c.last_ip }}</td>
-          <td class="mono small muted">{{ c.last_seen_human }}</td>
-          <td>
-            <div class="cell-actions">
-              <button type="button" class="secondary sm" data-client-action="rename" data-id="{{ c.id }}" data-name="{{ c.name }}">Rename</button>
-              <button type="button" class="secondary sm" data-client-action="toggle" data-id="{{ c.id }}" data-name="{{ c.name }}" data-enabled="{{ !c.enabled }}">{% if c.enabled %}Disable{% else %}Enable{% endif %}</button>
-              <button type="button" class="secondary sm" data-client-action="rotate" data-id="{{ c.id }}" data-name="{{ c.name }}">Rotate Token</button>
-              <button type="button" class="danger sm" data-client-action="delete" data-id="{{ c.id }}" data-name="{{ c.name }}">Delete</button>
-            </div>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  {% endif %}
-</div>
+</section>
 
 <dialog id="rename-client-modal" class="modal">
   <form id="rename-client-form">
     <div class="modal-header">
-      <h3 class="modal-title">Rename Client</h3>
-      <button type="button" class="ghost sm" data-close-modal aria-label="Close">&times;</button>
+      <h3 class="modal-title">Rename Client Node</h3>
+      <button type="button" class="ghost icon-only" data-close-modal aria-label="Close">&times;</button>
     </div>
     <div class="modal-body form-stack">
       <input id="rename-client-id" type="hidden">
       <div class="field">
-        <label for="rename-client-name">New Client Name</label>
+        <label for="rename-client-name">New Node Name</label>
         <input id="rename-client-name" required>
       </div>
     </div>
     <div class="modal-footer">
       <button type="button" class="secondary" data-close-modal>Cancel</button>
-      <button type="submit">Save Name</button>
+      <button type="submit" class="btn-primary">Save Name</button>
     </div>
   </form>
 </dialog>
