@@ -1,5 +1,10 @@
+pub mod api;
+pub mod assets;
 pub mod auth;
+pub mod metrics;
+pub mod pages;
 pub mod routes;
+pub mod views;
 
 use axum::Router;
 use std::net::SocketAddr;

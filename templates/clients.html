@@ -1,86 +1,125 @@
 {% extends "base.html" %}
 {% block title %}Clients — PortLink{% endblock %}
 {% block content %}
-<h1>Clients</h1>
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Clients</h1>
+    <p class="page-subtitle">Provision reverse-tunnel connectors, rotate credentials, and monitor connectivity</p>
+  </div>
+</div>
+
 <div class="card">
-  <h2>New Client</h2>
-  <form id="create-client-form" class="row">
-    <div class="field">
-      <label>Name</label>
+  <div class="card-head">
+    <div>
+      <h2 class="card-title">Register New Client</h2>
+      <p class="card-desc">A high-entropy token is generated once and stored only as a SHA-256 hash on the server</p>
+    </div>
+  </div>
+  <form id="create-client-form" class="form-inline">
+    <div class="field field-grow">
+      <label for="client-name">Client Name</label>
       <input id="client-name" placeholder="home-server" required>
     </div>
     <button type="submit">Create Client</button>
   </form>
-  <div id="token-box" style="display:none;margin-top:1rem;">
-    <div class="msg ok">Client created. Copy this config now — the token is shown only once:</div>
+
+  <div id="token-box" class="token-panel is-hidden">
+    <div class="token-panel-head">
+      <span id="token-panel-title" class="badge b-ok">Client created — copy this config now (shown once):</span>
+      <div class="cell-actions">
+        <button type="button" class="secondary sm" data-copy-target="token-snippet" data-copy-label="client.toml copied">Copy TOML</button>
+        <button id="copy-raw-token-btn" type="button" class="secondary sm">Copy Token</button>
+        <button id="dismiss-token-btn" type="button" class="ghost sm">Dismiss</button>
+      </div>
+    </div>
     <pre id="token-snippet"></pre>
   </div>
   <div id="client-msg" class="msg"></div>
 </div>
 
 <div class="card">
-  <h2>Registered Clients</h2>
-  <table>
-    <thead>
-      <tr><th>Name</th><th>ID</th><th>Status</th><th>RTT</th><th>Version / IP</th><th>Actions</th></tr>
-    </thead>
-    <tbody>
-      {% for c in clients %}
-      <tr>
-        <td>{{ c.name }}</td>
-        <td><code>{{ c.id }}</code></td>
-        <td>
-          {% if !c.enabled %}
-            <span class="badge b-muted">Disabled</span>
-          {% else if c.online %}
-            <span class="badge b-ok">Online</span>
-          {% else %}
-            <span class="badge b-warn">Offline</span>
-          {% endif %}
-        </td>
-        <td>{% if c.online %}{{ c.rtt_ms }} ms{% else %}—{% endif %}</td>
-        <td>{{ c.version }} / {{ c.last_ip }}</td>
-        <td class="row">
-          <button class="secondary" onclick="toggleClient('{{ c.id }}', {{ !c.enabled }})">{% if c.enabled %}Disable{% else %}Enable{% endif %}</button>
-          <button class="secondary" onclick="rotateToken('{{ c.id }}')">Rotate Token</button>
-          <button class="danger" onclick="deleteClient('{{ c.id }}')">Delete</button>
-        </td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="card-head">
+    <h2 class="card-title">Registered Clients ({{ clients.len() }})</h2>
+    <div class="toolbar">
+      <input id="client-search" type="search" placeholder="Filter clients by name, ID, or IP...">
+    </div>
+  </div>
+
+  {% if clients.is_empty() %}
+  <div class="empty-state">
+    <p class="empty-state-title">No registered clients</p>
+    <p class="empty-state-desc">Register your first client above to generate a <code>client.toml</code> configuration.</p>
+  </div>
+  {% else %}
+  <div class="table-wrap">
+    <table id="clients-table">
+      <thead>
+        <tr>
+          <th>Client</th>
+          <th>Status</th>
+          <th>RTT</th>
+          <th>Version / IP</th>
+          <th>Last Seen</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in clients %}
+        <tr data-search="{{ c.name }} {{ c.id }} {{ c.last_ip }} {{ c.version }}">
+          <td>
+            <div class="cell-stack">
+              <span class="cell-title">{{ c.name }}</span>
+              <span class="cell-sub">
+                <code>{{ c.id }}</code>
+                <button type="button" class="ghost sm" data-copy-text="{{ c.id }}" data-copy-label="Client ID copied">Copy ID</button>
+              </span>
+            </div>
+          </td>
+          <td>
+            {% if !c.enabled %}
+              <span class="badge b-muted"><span class="dot"></span>Disabled</span>
+            {% else if c.online %}
+              <span class="badge b-ok"><span class="dot pulse"></span>Online</span>
+            {% else %}
+              <span class="badge b-warn"><span class="dot"></span>Offline</span>
+            {% endif %}
+          </td>
+          <td class="mono">{% if c.online %}{{ c.rtt_ms }} ms{% else %}&mdash;{% endif %}</td>
+          <td class="mono small">{{ c.version }} / {{ c.last_ip }}</td>
+          <td class="mono small muted">{{ c.last_seen_human }}</td>
+          <td>
+            <div class="cell-actions">
+              <button type="button" class="secondary sm" data-client-action="rename" data-id="{{ c.id }}" data-name="{{ c.name }}">Rename</button>
+              <button type="button" class="secondary sm" data-client-action="toggle" data-id="{{ c.id }}" data-name="{{ c.name }}" data-enabled="{{ !c.enabled }}">{% if c.enabled %}Disable{% else %}Enable{% endif %}</button>
+              <button type="button" class="secondary sm" data-client-action="rotate" data-id="{{ c.id }}" data-name="{{ c.name }}">Rotate Token</button>
+              <button type="button" class="danger sm" data-client-action="delete" data-id="{{ c.id }}" data-name="{{ c.name }}">Delete</button>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
 </div>
-{% endblock %}
-{% block scripts %}
-<script>
-document.getElementById('create-client-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const msg = document.getElementById('client-msg');
-  msg.textContent = '';
-  try {
-    const res = await api('/api/v1/clients', 'POST', { name: document.getElementById('client-name').value });
-    document.getElementById('token-box').style.display = 'block';
-    document.getElementById('token-snippet').textContent = res.client_toml;
-    document.getElementById('client-name').value = '';
-  } catch (err) {
-    msg.className = 'msg err';
-    msg.textContent = err.message;
-  }
-});
-async function toggleClient(id, enabled) {
-  await api('/api/v1/clients/' + id, 'PATCH', { enabled });
-  location.reload();
-}
-async function rotateToken(id) {
-  if (!confirm('Rotate token and kick existing session?')) return;
-  const res = await api('/api/v1/clients/' + id + '/rotate-token', 'POST');
-  document.getElementById('token-box').style.display = 'block';
-  document.getElementById('token-snippet').textContent = res.client_toml;
-}
-async function deleteClient(id) {
-  if (!confirm('Delete this client and all its forwards?')) return;
-  await api('/api/v1/clients/' + id, 'DELETE');
-  location.reload();
-}
-</script>
+
+<dialog id="rename-client-modal" class="modal">
+  <form id="rename-client-form">
+    <div class="modal-header">
+      <h3 class="modal-title">Rename Client</h3>
+      <button type="button" class="ghost sm" data-close-modal aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body form-stack">
+      <input id="rename-client-id" type="hidden">
+      <div class="field">
+        <label for="rename-client-name">New Client Name</label>
+        <input id="rename-client-name" required>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="secondary" data-close-modal>Cancel</button>
+      <button type="submit">Save Name</button>
+    </div>
+  </form>
+</dialog>
 {% endblock %}

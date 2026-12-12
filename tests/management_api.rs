@@ -243,15 +243,70 @@ async fn web_auth_live_rule_lifecycle_and_token_rotation() {
     .await;
     assert_eq!(conflict.status, 409);
 
-    // 8. Prometheus /metrics and HTML dashboard render cleanly
+    // 8. Prometheus /metrics, static assets, strict CSP, and HTML pages render cleanly
     let met = http_req(server.web_addr, "GET", "/metrics", None, None, None).await;
     assert_eq!(met.status, 200);
     assert!(met.body.contains("portlink_client_online"));
     assert!(met.body.contains("portlink_bytes_total"));
 
+    let css = http_req(server.web_addr, "GET", "/assets/app.css", None, None, None).await;
+    assert_eq!(css.status, 200);
+    assert!(css.headers["content-type"].starts_with("text/css"));
+    assert!(css.body.contains("--accent"));
+
+    let js = http_req(server.web_addr, "GET", "/assets/app.js", None, None, None).await;
+    assert_eq!(js.status, 200);
+    assert!(js.headers["content-type"].starts_with("application/javascript"));
+
     let dash = http_req(server.web_addr, "GET", "/", Some(&cookie), None, None).await;
     assert_eq!(dash.status, 200);
     assert!(dash.body.contains("PortLink"));
+    let csp = dash.headers.get("content-security-policy").unwrap();
+    assert!(csp.contains("script-src 'self'"));
+    assert!(!csp.contains("unsafe-inline"));
+
+    for page in ["/clients", "/forwards", "/audit", "/settings"] {
+        let resp = http_req(server.web_addr, "GET", page, Some(&cookie), None, None).await;
+        assert_eq!(resp.status, 200, "page {page} failed");
+        assert!(resp.body.contains("/assets/app.css"));
+        assert!(resp.body.contains("/assets/app.js"));
+    }
+
+    // 8b. Update forward rule metadata via PATCH and port settings via PATCH
+    let update_fwd_body = serde_json::json!({
+        "client_id": client_id,
+        "name": "live-echo-renamed",
+        "proto": "tcp",
+        "bind_addr": "127.0.0.1",
+        "public_port": free_port,
+        "target_host": "127.0.0.1",
+        "target_port": target_port,
+        "proxy_protocol": "off",
+        "allow_cidrs": ["127.0.0.1/32"],
+        "enabled": true
+    })
+    .to_string();
+    let updated_f = http_req(
+        server.web_addr,
+        "PATCH",
+        &format!("/api/v1/forwards/{fwd_id}"),
+        Some(&cookie),
+        Some(&csrf),
+        Some(&update_fwd_body),
+    )
+    .await;
+    assert_eq!(updated_f.status, 200);
+
+    let update_settings = http_req(
+        server.web_addr,
+        "PATCH",
+        "/api/v1/settings",
+        Some(&cookie),
+        Some(&csrf),
+        Some(r#"{"allow":["1024-65535","443"],"deny":["7000","7001"]}"#),
+    )
+    .await;
+    assert_eq!(update_settings.status, 200);
 
     // 9. Toggle disable unbinds port immediately
     let tog = http_req(

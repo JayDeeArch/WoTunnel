@@ -30,7 +30,7 @@ The binary is at `target/release/portlink` on Linux or `target/release/portlink.
 
 ## Run a server
 
-Create `server.toml`:
+Start from [examples/server.toml.example](examples/server.toml.example) or create `server.toml`:
 
 ```toml
 [server]
@@ -55,7 +55,7 @@ The management UI listens on loopback by default. Reach it with an SSH tunnel (`
 
 ## Connect a client
 
-In the web UI, sign in and create a client. Copy its token and the server's SPKI fingerprint into `client.toml`:
+In the web UI, sign in and create a client. Copy its generated snippet (or start from [examples/client.toml.example](examples/client.toml.example)) into `client.toml`:
 
 ```toml
 [client]
@@ -86,9 +86,19 @@ The client initiates the connection to the server, so it does not need an inboun
 
 ## Create a forward
 
-Once the client appears online, use **Forwards → Add** in the UI. Choose TCP, UDP, or both; a public bind address and port on the server; and the target host and port reachable from the client. The server binds the public listener and pushes the rule to the client without a restart. Confirm the selected public port is permitted by `ports.allow` and is reachable through your firewall.
+Once the client appears online, open **Forwards** in the web UI to add, edit, filter, toggle, or delete rules live. Choose TCP, UDP, or both; a public bind address and port on the server; optional source CIDR restrictions; PROXY protocol (v1/v2); and the target host and port reachable from the client. The server binds the public listener and pushes the rule to the client without a restart. Confirm the selected public port is permitted by the server port policy (editable under **Settings**) and is reachable through your firewall.
 
 Unauthenticated health endpoints are available at `/healthz` and `/readyz`; Prometheus metrics are at `/metrics`.
+
+## Repository layout
+
+- `src/common/`, `src/proto/`, `src/transport/` — shared networking utilities, wire protocol, and TLS 1.3 + yamux transport
+- `src/client/` — NAT-friendly reverse-tunnel client (`--features client`)
+- `src/server/` — control plane, TCP/UDP forwarders, SQLite store, and modular web console (`src/server/web/`) (`--features server`)
+- `templates/` and `static/` — Askama HTML templates and embedded CSS/JS assets served with strict CSP
+- `migrations/` — SQLite schema migrations
+- `examples/` — documented starter `server.toml` and `client.toml` templates
+- `tests/` — end-to-end TCP, UDP, and management API integration tests
 
 ## Development
 

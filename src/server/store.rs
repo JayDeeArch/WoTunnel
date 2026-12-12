@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::common::unix_timestamp_secs;
 use crate::config::{StaticClientConfig, StaticForwardConfig, generate_client_token, hash_token};
-use crate::proto::{Proto, ProxyProtocol, Rule};
+use crate::proto::{DEFAULT_UDP_IDLE_SECS, Proto, ProxyProtocol, Rule};
 
 #[derive(Debug, Clone)]
 pub struct ClientRow {
@@ -169,7 +169,7 @@ impl Store {
             for f in &forwards {
                 let cidrs = serde_json::to_string(&f.allow_cidrs).unwrap_or_else(|_| "[]".into());
                 let max_conns = f.max_conns.unwrap_or(default_max_conns);
-                let udp_idle = f.udp_idle_secs.unwrap_or(60);
+                let udp_idle = f.udp_idle_secs.unwrap_or(DEFAULT_UDP_IDLE_SECS);
                 tx.execute(
                     "INSERT INTO forwards (
                         id, client_id, name, proto, bind_addr, public_port,
@@ -181,12 +181,12 @@ impl Store {
                         f.id,
                         f.client_id,
                         if f.name.is_empty() { &f.id } else { &f.name },
-                        proto_to_str(f.proto),
+                        f.proto.as_str(),
                         f.bind_addr.to_string(),
                         i64::from(f.public_port),
                         f.target_host,
                         i64::from(f.target_port),
-                        proxy_to_str(f.proxy_protocol),
+                        f.proxy_protocol.as_str(),
                         cidrs,
                         i64::from(max_conns),
                         i64::from(udp_idle),
@@ -258,14 +258,7 @@ impl Store {
                  VALUES (?1, ?2, ?3, 1, ?4)",
                 params![id, name, token_hash.as_slice(), now],
             );
-            if let Err(rusqlite::Error::SqliteFailure(err, _)) = &res
-                && err.code == rusqlite::ErrorCode::ConstraintViolation
-            {
-                return Err(StoreError::Conflict(format!(
-                    "client name '{name}' already exists"
-                )));
-            }
-            res?;
+            map_client_name_conflict(res, &name)?;
 
             append_audit_tx(
                 &tx,
@@ -327,15 +320,7 @@ impl Store {
                 "UPDATE clients SET name = ?1, enabled = ?2 WHERE id = ?3",
                 params![row.name, i32::from(row.enabled), row.id],
             );
-            if let Err(rusqlite::Error::SqliteFailure(err, _)) = &res
-                && err.code == rusqlite::ErrorCode::ConstraintViolation
-            {
-                return Err(StoreError::Conflict(format!(
-                    "client name '{}' already exists",
-                    row.name
-                )));
-            }
-            res?;
+            map_client_name_conflict(res, &row.name)?;
 
             append_audit_tx(
                 &tx,
@@ -473,12 +458,12 @@ impl Store {
                     row.id,
                     row.client_id,
                     row.name,
-                    proto_to_str(row.proto),
+                    row.proto.as_str(),
                     row.bind_addr.to_string(),
                     i64::from(row.public_port),
                     row.target_host,
                     i64::from(row.target_port),
-                    proxy_to_str(row.proxy_protocol),
+                    row.proxy_protocol.as_str(),
                     cidrs,
                     i64::from(row.max_conns),
                     i64::from(row.udp_idle_secs),
@@ -495,7 +480,7 @@ impl Store {
                 &serde_json::json!({
                     "name": row.name,
                     "client_id": row.client_id,
-                    "proto": proto_to_str(row.proto),
+                    "proto": row.proto.as_str(),
                     "bind_addr": row.bind_addr.to_string(),
                     "public_port": row.public_port,
                     "target": format!("{}:{}", row.target_host, row.target_port),
@@ -525,12 +510,12 @@ impl Store {
                 params![
                     row.client_id,
                     row.name,
-                    proto_to_str(row.proto),
+                    row.proto.as_str(),
                     row.bind_addr.to_string(),
                     i64::from(row.public_port),
                     row.target_host,
                     i64::from(row.target_port),
-                    proxy_to_str(row.proxy_protocol),
+                    row.proxy_protocol.as_str(),
                     cidrs,
                     i64::from(row.max_conns),
                     i64::from(row.udp_idle_secs),
@@ -549,7 +534,7 @@ impl Store {
                 Some(&row.id),
                 &serde_json::json!({
                     "name": row.name,
-                    "proto": proto_to_str(row.proto),
+                    "proto": row.proto.as_str(),
                     "public_port": row.public_port,
                     "target": format!("{}:{}", row.target_host, row.target_port),
                     "enabled": row.enabled,
@@ -829,20 +814,19 @@ fn map_forward_row(r: &rusqlite::Row<'_>) -> Result<ForwardRow, rusqlite::Error>
     })
 }
 
-fn proto_to_str(p: Proto) -> &'static str {
-    match p {
-        Proto::Tcp => "tcp",
-        Proto::Udp => "udp",
-        Proto::Both => "both",
+fn map_client_name_conflict(
+    res: Result<usize, rusqlite::Error>,
+    name: &str,
+) -> Result<(), StoreError> {
+    if let Err(rusqlite::Error::SqliteFailure(err, _)) = &res
+        && err.code == rusqlite::ErrorCode::ConstraintViolation
+    {
+        return Err(StoreError::Conflict(format!(
+            "client name '{name}' already exists"
+        )));
     }
-}
-
-fn proxy_to_str(p: ProxyProtocol) -> &'static str {
-    match p {
-        ProxyProtocol::Off => "off",
-        ProxyProtocol::V1 => "v1",
-        ProxyProtocol::V2 => "v2",
-    }
+    res?;
+    Ok(())
 }
 
 #[cfg(test)]

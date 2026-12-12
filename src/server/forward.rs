@@ -14,7 +14,10 @@ use crate::common::sockets::{close_with_rst, configure_tcp_nodelay};
 use crate::common::{canonicalize_addr, unix_timestamp_secs};
 use crate::config::{PortPolicy, StaticForwardConfig, ips_conflict};
 use crate::proto::codec::{PrefixedStream, data_header_framed, recv_msg_required, send_msg};
-use crate::proto::{DATA_OPEN_TIMEOUT_SECS, OpenRequest, OpenResponse, Proto, ProxyProtocol, Rule};
+use crate::proto::{
+    DATA_OPEN_TIMEOUT_SECS, DEFAULT_UDP_IDLE_SECS, OpenRequest, OpenResponse, Proto, ProxyProtocol,
+    Rule,
+};
 use crate::server::control::{ServerEvent, SessionRegistry};
 use crate::server::stats::{RuleStats, ServerStats};
 use crate::server::store::{ForwardRow, Store, StoreError};
@@ -166,7 +169,7 @@ impl ForwardManager {
                 proxy_protocol: fwd.proxy_protocol,
                 allow_cidrs: fwd.allow_cidrs.clone(),
                 max_conns: fwd.max_conns.unwrap_or(self.default_max_conns),
-                udp_idle_secs: fwd.udp_idle_secs.unwrap_or(60),
+                udp_idle_secs: fwd.udp_idle_secs.unwrap_or(DEFAULT_UDP_IDLE_SECS),
                 unbind_when_offline: fwd.unbind_when_offline,
                 enabled: fwd.enabled,
             };
@@ -224,27 +227,7 @@ impl ForwardManager {
         }
 
         let id = format!("fwd_{}", ulid::Ulid::new());
-        let row = ForwardRow {
-            id: id.clone(),
-            client_id: input.client_id,
-            name: if input.name.trim().is_empty() {
-                id.clone()
-            } else {
-                input.name.trim().to_owned()
-            },
-            proto: input.proto,
-            bind_addr: input.bind_addr,
-            public_port: input.public_port,
-            target_host: input.target_host.trim().to_owned(),
-            target_port: input.target_port,
-            proxy_protocol: input.proxy_protocol,
-            allow_cidrs: input.allow_cidrs,
-            max_conns: input.max_conns.unwrap_or(self.default_max_conns).max(1),
-            udp_idle_secs: input.udp_idle_secs.unwrap_or(60).max(1),
-            unbind_when_offline: input.unbind_when_offline,
-            enabled: input.enabled,
-            created_at: unix_timestamp_secs(),
-        };
+        let row = self.build_forward_row(id.clone(), &id, unix_timestamp_secs(), input);
 
         let existing = store.list_forwards().await?;
         if row.enabled {
@@ -303,27 +286,7 @@ impl ForwardManager {
             )));
         }
 
-        let new_row = ForwardRow {
-            id: old.id.clone(),
-            client_id: input.client_id,
-            name: if input.name.trim().is_empty() {
-                old.name.clone()
-            } else {
-                input.name.trim().to_owned()
-            },
-            proto: input.proto,
-            bind_addr: input.bind_addr,
-            public_port: input.public_port,
-            target_host: input.target_host.trim().to_owned(),
-            target_port: input.target_port,
-            proxy_protocol: input.proxy_protocol,
-            allow_cidrs: input.allow_cidrs,
-            max_conns: input.max_conns.unwrap_or(self.default_max_conns).max(1),
-            udp_idle_secs: input.udp_idle_secs.unwrap_or(60).max(1),
-            unbind_when_offline: input.unbind_when_offline,
-            enabled: input.enabled,
-            created_at: old.created_at,
-        };
+        let new_row = self.build_forward_row(old.id.clone(), &old.name, old.created_at, input);
 
         let existing = store.list_forwards().await?;
         if new_row.enabled {
@@ -340,12 +303,7 @@ impl ForwardManager {
             match Self::bind_sockets(&spec).await {
                 Ok(b) => Some(b),
                 Err(bind_err) => {
-                    // Best-effort restore of old listener if it was enabled.
-                    if old.enabled
-                        && let Ok(old_sockets) = Self::bind_sockets(&ForwardSpec::from(&old)).await
-                    {
-                        self.spawn_bound(ForwardSpec::from(&old), old_sockets, shutdown);
-                    }
+                    self.restore_previous_listener(&old, shutdown).await;
                     return Err(bind_err);
                 }
             }
@@ -360,11 +318,7 @@ impl ForwardManager {
             Ok(r) => r,
             Err(e) => {
                 drop(bound);
-                if old.enabled
-                    && let Ok(old_sockets) = Self::bind_sockets(&ForwardSpec::from(&old)).await
-                {
-                    self.spawn_bound(ForwardSpec::from(&old), old_sockets, shutdown);
-                }
+                self.restore_previous_listener(&old, shutdown).await;
                 return Err(e.into());
             }
         };
@@ -408,6 +362,50 @@ impl ForwardManager {
             rule_id: updated.id.clone(),
         });
         Ok(updated)
+    }
+
+    fn build_forward_row(
+        &self,
+        id: String,
+        fallback_name: &str,
+        created_at: i64,
+        input: ForwardInput,
+    ) -> ForwardRow {
+        let name = if input.name.trim().is_empty() {
+            fallback_name.to_owned()
+        } else {
+            input.name.trim().to_owned()
+        };
+        ForwardRow {
+            id,
+            client_id: input.client_id,
+            name,
+            proto: input.proto,
+            bind_addr: input.bind_addr,
+            public_port: input.public_port,
+            target_host: input.target_host.trim().to_owned(),
+            target_port: input.target_port,
+            proxy_protocol: input.proxy_protocol,
+            allow_cidrs: input.allow_cidrs,
+            max_conns: input.max_conns.unwrap_or(self.default_max_conns).max(1),
+            udp_idle_secs: input.udp_idle_secs.unwrap_or(DEFAULT_UDP_IDLE_SECS).max(1),
+            unbind_when_offline: input.unbind_when_offline,
+            enabled: input.enabled,
+            created_at,
+        }
+    }
+
+    async fn restore_previous_listener(
+        self: &Arc<Self>,
+        old: &ForwardRow,
+        shutdown: &CancellationToken,
+    ) {
+        if old.enabled {
+            let old_spec = ForwardSpec::from(old);
+            if let Ok(old_sockets) = Self::bind_sockets(&old_spec).await {
+                self.spawn_bound(old_spec, old_sockets, shutdown);
+            }
+        }
     }
 
     pub async fn toggle_forward_live(
@@ -726,22 +724,27 @@ async fn run_tcp_accept_loop(listener: TcpListener, ctx: TcpAcceptCtx) {
                     .map(canonicalize_addr)
                     .unwrap_or(peer);
 
-                let rule_id = ctx.rule_id.clone();
-                let proxy_protocol = ctx.proxy_protocol;
-                let stats = ctx.stats.clone();
-                let cancel = ctx.cancel.child_token();
+                let visitor_ctx = VisitorTcpCtx {
+                    visitor,
+                    peer,
+                    local,
+                    rule_id: ctx.rule_id.clone(),
+                    proxy_protocol: ctx.proxy_protocol,
+                    session,
+                    stats: ctx.stats.clone(),
+                    cancel: ctx.cancel.child_token(),
+                };
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    handle_visitor_tcp(visitor, peer, local, rule_id, proxy_protocol, session, stats, cancel).await;
+                    handle_visitor_tcp(visitor_ctx).await;
                 });
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_visitor_tcp(
+struct VisitorTcpCtx {
     visitor: TcpStream,
     peer: SocketAddr,
     local: SocketAddr,
@@ -750,7 +753,19 @@ async fn handle_visitor_tcp(
     session: Arc<crate::server::control::SessionHandle>,
     stats: Arc<RuleStats>,
     cancel: CancellationToken,
-) {
+}
+
+async fn handle_visitor_tcp(ctx: VisitorTcpCtx) {
+    let VisitorTcpCtx {
+        visitor,
+        peer,
+        local,
+        rule_id,
+        proxy_protocol,
+        session,
+        stats,
+        cancel,
+    } = ctx;
     let open_res = tokio::time::timeout(Duration::from_secs(DATA_OPEN_TIMEOUT_SECS), async {
         let stream = session.mux.open_stream().await?;
         let mut framed = data_header_framed(stream);

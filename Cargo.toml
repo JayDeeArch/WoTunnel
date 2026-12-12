@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Lightweight, multithreaded reverse TCP/UDP port forwarder"
+readme = "README.md"
+repository = "https://github.com/JayDeeArch/WoTunnel"
 license = "MIT OR Apache-2.0"
 
 [features]

@@ -183,25 +183,21 @@ pub async fn run_udp_accept_loop(socket: Arc<UdpSocket>, ctx: UdpAcceptCtx) {
 
         if inserted {
             let task_flows = flows.clone();
-            let task_socket = socket.clone();
-            let task_rule_id = ctx.rule_id.clone();
-            let task_stats = ctx.stats.clone();
-            let task_epoch = epoch;
+            let flow_ctx = UdpFlowTaskCtx {
+                rule_id: ctx.rule_id.clone(),
+                canonical_peer,
+                raw_peer,
+                entry: new_entry.clone(),
+                rx,
+                socket: socket.clone(),
+                session,
+                stats: ctx.stats.clone(),
+                epoch,
+                cancel: flow_cancel,
+            };
             tokio::spawn(async move {
-                let _guard = FlowCounterGuard::new(task_stats.clone());
-                run_udp_flow_task(
-                    task_rule_id,
-                    canonical_peer,
-                    raw_peer,
-                    new_entry.clone(),
-                    rx,
-                    task_socket,
-                    session,
-                    task_stats,
-                    task_epoch,
-                    flow_cancel,
-                )
-                .await;
+                let _guard = FlowCounterGuard::new(flow_ctx.stats.clone());
+                run_udp_flow_task(flow_ctx).await;
                 task_flows.remove_if(&canonical_peer, |_, cur| Arc::ptr_eq(cur, &new_entry));
             });
         }
@@ -213,25 +209,26 @@ pub async fn run_udp_accept_loop(socket: Arc<UdpSocket>, ctx: UdpAcceptCtx) {
     flows.clear();
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_udp_flow_task(
+struct UdpFlowTaskCtx {
     rule_id: String,
     canonical_peer: SocketAddr,
     raw_peer: SocketAddr,
     entry: Arc<UdpFlowEntry>,
-    mut rx: mpsc::Receiver<Bytes>,
+    rx: mpsc::Receiver<Bytes>,
     socket: Arc<UdpSocket>,
     session: Arc<SessionHandle>,
     stats: Arc<RuleStats>,
     epoch: Instant,
     cancel: CancellationToken,
-) {
+}
+
+async fn run_udp_flow_task(mut ctx: UdpFlowTaskCtx) {
     let open_res = tokio::time::timeout(Duration::from_secs(DATA_OPEN_TIMEOUT_SECS), async {
-        let stream = session.mux.open_stream().await?;
+        let stream = ctx.session.mux.open_stream().await?;
         let mut framed = data_header_framed(stream);
         let req = OpenRequest::Udp {
-            rule_id: rule_id.clone(),
-            peer: canonical_peer,
+            rule_id: ctx.rule_id.clone(),
+            peer: ctx.canonical_peer,
         };
         send_msg(&mut framed, &req).await?;
         let resp: OpenResponse = recv_msg_required(&mut framed).await?;
@@ -242,20 +239,40 @@ async fn run_udp_flow_task(
     let (framed, resp) = match open_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
-            debug!(%rule_id, %canonical_peer, error = %e, "failed opening UDP mux stream");
-            stats.total_conns_open_err.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                rule_id = %ctx.rule_id,
+                peer = %ctx.canonical_peer,
+                error = %e,
+                "failed opening UDP mux stream"
+            );
+            ctx.stats
+                .total_conns_open_err
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         Err(_) => {
-            debug!(%rule_id, %canonical_peer, "UDP OpenResponse timed out");
-            stats.total_conns_open_err.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                rule_id = %ctx.rule_id,
+                peer = %ctx.canonical_peer,
+                "UDP OpenResponse timed out"
+            );
+            ctx.stats
+                .total_conns_open_err
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
     };
 
     if let OpenResponse::Err { code } = resp {
-        debug!(%rule_id, %canonical_peer, ?code, "client rejected UDP flow");
-        stats.total_conns_open_err.fetch_add(1, Ordering::Relaxed);
+        debug!(
+            rule_id = %ctx.rule_id,
+            peer = %ctx.canonical_peer,
+            ?code,
+            "client rejected UDP flow"
+        );
+        ctx.stats
+            .total_conns_open_err
+            .fetch_add(1, Ordering::Relaxed);
         return;
     }
 
@@ -263,31 +280,48 @@ async fn run_udp_flow_task(
 
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = session.cancel.cancelled() => break,
-            maybe_pkt = rx.recv() => {
+            _ = ctx.cancel.cancelled() => break,
+            _ = ctx.session.cancel.cancelled() => break,
+            maybe_pkt = ctx.rx.recv() => {
                 let Some(pkt) = maybe_pkt else {
                     break;
                 };
                 let len = pkt.len();
                 if let Err(e) = dgram_stream.send(pkt).await {
-                    debug!(%rule_id, %canonical_peer, error = %e, "UDP mux write error");
+                    debug!(
+                        rule_id = %ctx.rule_id,
+                        peer = %ctx.canonical_peer,
+                        error = %e,
+                        "UDP mux write error"
+                    );
                     break;
                 }
-                stats.bytes.record_rx(len);
+                ctx.stats.bytes.record_rx(len);
             }
             inbound = dgram_stream.next() => {
                 match inbound {
                     Some(Ok(bytes)) => {
-                        entry.last_activity_secs.store(epoch.elapsed().as_secs(), Ordering::Relaxed);
-                        if let Err(e) = socket.send_to(&bytes, raw_peer).await {
-                            debug!(%rule_id, %canonical_peer, error = %e, "UDP public send_to error");
+                        ctx.entry
+                            .last_activity_secs
+                            .store(ctx.epoch.elapsed().as_secs(), Ordering::Relaxed);
+                        if let Err(e) = ctx.socket.send_to(&bytes, ctx.raw_peer).await {
+                            debug!(
+                                rule_id = %ctx.rule_id,
+                                peer = %ctx.canonical_peer,
+                                error = %e,
+                                "UDP public send_to error"
+                            );
                         } else {
-                            stats.bytes.record_tx(bytes.len());
+                            ctx.stats.bytes.record_tx(bytes.len());
                         }
                     }
                     Some(Err(e)) => {
-                        debug!(%rule_id, %canonical_peer, error = %e, "UDP mux read error");
+                        debug!(
+                            rule_id = %ctx.rule_id,
+                            peer = %ctx.canonical_peer,
+                            error = %e,
+                            "UDP mux read error"
+                        );
                         break;
                     }
                     None => break,

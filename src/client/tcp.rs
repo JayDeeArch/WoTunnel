@@ -6,7 +6,8 @@ use tokio::net::TcpStream;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tracing::debug;
 
-use crate::client::acl::{AclResolveError, TargetAcl};
+use crate::client::acl::TargetAcl;
+use crate::client::{resolve_rule_target, send_open_err};
 use crate::common::proxy_proto::encode_proxy_header;
 use crate::common::sockets::configure_tcp_nodelay;
 use crate::proto::codec::{PrefixedStream, send_msg};
@@ -23,43 +24,12 @@ pub async fn handle_tcp_open(
     dial_timeout: Duration,
 ) {
     if !rule.proto.includes_tcp() {
-        let _ = send_msg(
-            &mut framed,
-            &OpenResponse::Err {
-                code: OpenErrCode::RuleNotFound,
-            },
-        )
-        .await;
+        send_open_err(&mut framed, OpenErrCode::RuleNotFound).await;
         return;
     }
 
-    let addrs = match acl
-        .resolve_and_filter(&rule.target_host, rule.target_port)
-        .await
-    {
-        Ok(addrs) => addrs,
-        Err(AclResolveError::DeniedByAcl { .. }) => {
-            debug!(rule_id = %rule.id, target = %rule.target_host, "target denied by ACL");
-            let _ = send_msg(
-                &mut framed,
-                &OpenResponse::Err {
-                    code: OpenErrCode::DeniedByAcl,
-                },
-            )
-            .await;
-            return;
-        }
-        Err(AclResolveError::DnsFailed { .. }) => {
-            debug!(rule_id = %rule.id, target = %rule.target_host, "target DNS resolution failed");
-            let _ = send_msg(
-                &mut framed,
-                &OpenResponse::Err {
-                    code: OpenErrCode::DnsFailed,
-                },
-            )
-            .await;
-            return;
-        }
+    let Some(addrs) = resolve_rule_target(&mut framed, &rule, &acl).await else {
+        return;
     };
 
     let dial_res = tokio::time::timeout(dial_timeout, TcpStream::connect(addrs.as_slice())).await;
@@ -67,24 +37,12 @@ pub async fn handle_tcp_open(
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
             debug!(rule_id = %rule.id, error = %e, "target TCP connect failed");
-            let _ = send_msg(
-                &mut framed,
-                &OpenResponse::Err {
-                    code: OpenErrCode::Refused,
-                },
-            )
-            .await;
+            send_open_err(&mut framed, OpenErrCode::Refused).await;
             return;
         }
         Err(_) => {
             debug!(rule_id = %rule.id, "target TCP connect timed out");
-            let _ = send_msg(
-                &mut framed,
-                &OpenResponse::Err {
-                    code: OpenErrCode::Timeout,
-                },
-            )
-            .await;
+            send_open_err(&mut framed, OpenErrCode::Timeout).await;
             return;
         }
     };
@@ -95,13 +53,7 @@ pub async fn handle_tcp_open(
         let hdr = encode_proxy_header(proxy_protocol, peer, local);
         if let Err(e) = target.write_all(&hdr).await {
             debug!(rule_id = %rule.id, error = %e, "failed writing PROXY header");
-            let _ = send_msg(
-                &mut framed,
-                &OpenResponse::Err {
-                    code: OpenErrCode::Refused,
-                },
-            )
-            .await;
+            send_open_err(&mut framed, OpenErrCode::Refused).await;
             return;
         }
     }

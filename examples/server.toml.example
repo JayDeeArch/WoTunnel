@@ -1,0 +1,29 @@
+# Example PortLink server configuration
+# Copy to server.local.toml (git-ignored) and adjust for your environment.
+
+[server]
+control_bind = "0.0.0.0:7000"
+data_dir = "/var/lib/portlink"
+worker_threads = 0          # 0 = use all available CPU cores
+shutdown_grace_secs = 5
+log_format = "pretty"       # "pretty" or "json"
+
+[tls]
+mode = "self_signed"        # "self_signed" or "files"
+# cert_path = "/etc/portlink/cert.pem"
+# key_path = "/etc/portlink/key.pem"
+
+[web]
+bind = "127.0.0.1:7001"     # Keep on loopback or place behind an HTTPS reverse proxy
+behind_tls_proxy = false    # Set true when served over HTTPS via a reverse proxy
+
+[ports]
+allow = ["1024-65535", "80", "443"]
+deny = ["7000", "7001"]
+
+[limits]
+max_conns_per_rule_default = 2048
+max_udp_flows_per_rule = 4096
+max_mux_streams_per_client = 8192
+max_preauth_conns = 128
+dial_timeout_secs = 8

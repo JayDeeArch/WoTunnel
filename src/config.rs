@@ -395,16 +395,7 @@ fn default_bind_ip() -> IpAddr {
 impl ServerConfig {
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
         let mut cfg = match path {
-            Some(p) => {
-                let raw = std::fs::read_to_string(p).map_err(|source| ConfigError::ReadFile {
-                    path: p.to_path_buf(),
-                    source,
-                })?;
-                toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
-                    path: p.to_path_buf(),
-                    source: Box::new(source),
-                })?
-            }
+            Some(p) => load_toml_file(p)?,
             None => Self::default(),
         };
         cfg.apply_env()?;
@@ -421,21 +412,11 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("PORTLINK_DATA_DIR") {
             self.server.data_dir = PathBuf::from(v);
         }
-        if let Ok(v) = std::env::var("PORTLINK_WORKER_THREADS") {
-            self.server.worker_threads = v
-                .parse()
-                .map_err(|e| ConfigError::Validation(format!("PORTLINK_WORKER_THREADS: {e}")))?;
+        if let Some(threads) = parse_env_usize("PORTLINK_WORKER_THREADS")? {
+            self.server.worker_threads = threads;
         }
-        if let Ok(v) = std::env::var("PORTLINK_LOG_FORMAT") {
-            self.server.log_format = match v.to_ascii_lowercase().as_str() {
-                "pretty" => LogFormat::Pretty,
-                "json" => LogFormat::Json,
-                _ => {
-                    return Err(ConfigError::Validation(format!(
-                        "PORTLINK_LOG_FORMAT must be 'pretty' or 'json', got '{v}'"
-                    )));
-                }
-            };
+        if let Some(fmt) = parse_env_log_format("PORTLINK_LOG_FORMAT")? {
+            self.server.log_format = fmt;
         }
         Ok(())
     }
@@ -610,16 +591,7 @@ impl Default for AclConfig {
 impl ClientConfig {
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
         let mut cfg = match path {
-            Some(p) => {
-                let raw = std::fs::read_to_string(p).map_err(|source| ConfigError::ReadFile {
-                    path: p.to_path_buf(),
-                    source,
-                })?;
-                toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
-                    path: p.to_path_buf(),
-                    source: Box::new(source),
-                })?
-            }
+            Some(p) => load_toml_file(p)?,
             None => Self::default(),
         };
         cfg.apply_env()?;
@@ -637,21 +609,11 @@ impl ClientConfig {
         if let Ok(v) = std::env::var("PORTLINK_SERVER_FINGERPRINT") {
             self.client.server_fingerprint = if v.trim().is_empty() { None } else { Some(v) };
         }
-        if let Ok(v) = std::env::var("PORTLINK_WORKER_THREADS") {
-            self.client.worker_threads = v
-                .parse()
-                .map_err(|e| ConfigError::Validation(format!("PORTLINK_WORKER_THREADS: {e}")))?;
+        if let Some(threads) = parse_env_usize("PORTLINK_WORKER_THREADS")? {
+            self.client.worker_threads = threads;
         }
-        if let Ok(v) = std::env::var("PORTLINK_LOG_FORMAT") {
-            self.client.log_format = match v.to_ascii_lowercase().as_str() {
-                "pretty" => LogFormat::Pretty,
-                "json" => LogFormat::Json,
-                _ => {
-                    return Err(ConfigError::Validation(format!(
-                        "PORTLINK_LOG_FORMAT must be 'pretty' or 'json', got '{v}'"
-                    )));
-                }
-            };
+        if let Some(fmt) = parse_env_log_format("PORTLINK_LOG_FORMAT")? {
+            self.client.log_format = fmt;
         }
         Ok(())
     }
@@ -673,6 +635,40 @@ impl ClientConfig {
             ));
         }
         Ok(())
+    }
+}
+
+fn load_toml_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ConfigError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
+        path: path.to_path_buf(),
+        source: Box::new(source),
+    })
+}
+
+fn parse_env_usize(name: &str) -> Result<Option<usize>, ConfigError> {
+    match std::env::var(name) {
+        Ok(v) => v
+            .parse()
+            .map(Some)
+            .map_err(|e| ConfigError::Validation(format!("{name}: {e}"))),
+        Err(_) => Ok(None),
+    }
+}
+
+fn parse_env_log_format(name: &str) -> Result<Option<LogFormat>, ConfigError> {
+    match std::env::var(name) {
+        Ok(v) => match v.to_ascii_lowercase().as_str() {
+            "pretty" => Ok(Some(LogFormat::Pretty)),
+            "json" => Ok(Some(LogFormat::Json)),
+            _ => Err(ConfigError::Validation(format!(
+                "{name} must be 'pretty' or 'json', got '{v}'"
+            ))),
+        },
+        Err(_) => Ok(None),
     }
 }
 

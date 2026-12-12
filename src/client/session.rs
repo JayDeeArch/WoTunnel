@@ -18,7 +18,7 @@ use crate::proto::codec::{
 };
 use crate::proto::{
     ControlMsg, HEARTBEAT_TIMEOUT_SECS, HelloErrCode, KickReason, MIN_PROTO_VER, OpenErrCode,
-    OpenRequest, OpenResponse, PROTO_VER, Rule, RuleClientState, capabilities,
+    OpenRequest, PROTO_VER, Rule, RuleClientState, capabilities,
 };
 use crate::transport::tls_yamux::{build_client_tls_config, connect_tls_yamux};
 use crate::transport::{MuxSession, MuxStream};
@@ -409,38 +409,24 @@ async fn dispatch_data_stream(
         }
     };
 
+    let rule_id = match &req {
+        OpenRequest::Tcp { rule_id, .. } | OpenRequest::Udp { rule_id, .. } => rule_id,
+    };
+    let Some(rule) = rules.read().await.get(rule_id).cloned() else {
+        crate::client::send_open_err(&mut framed, OpenErrCode::RuleNotFound).await;
+        return;
+    };
+
     match req {
         OpenRequest::Tcp {
-            rule_id,
             peer,
             local,
             proxy_protocol,
+            ..
         } => {
-            let rule_opt = rules.read().await.get(&rule_id).cloned();
-            let Some(rule) = rule_opt else {
-                let _ = send_msg(
-                    &mut framed,
-                    &OpenResponse::Err {
-                        code: OpenErrCode::RuleNotFound,
-                    },
-                )
-                .await;
-                return;
-            };
             handle_tcp_open(framed, rule, peer, local, proxy_protocol, acl, dial_timeout).await;
         }
-        OpenRequest::Udp { rule_id, peer: _ } => {
-            let rule_opt = rules.read().await.get(&rule_id).cloned();
-            let Some(rule) = rule_opt else {
-                let _ = send_msg(
-                    &mut framed,
-                    &OpenResponse::Err {
-                        code: OpenErrCode::RuleNotFound,
-                    },
-                )
-                .await;
-                return;
-            };
+        OpenRequest::Udp { .. } => {
             handle_udp_open(framed, rule, acl).await;
         }
     }

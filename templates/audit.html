@@ -1,23 +1,71 @@
 {% extends "base.html" %}
 {% block title %}Audit Log — PortLink{% endblock %}
 {% block content %}
-<h1>Audit Log</h1>
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Audit Log</h1>
+    <p class="page-subtitle">Most recent 200 administrative mutations persisted in SQLite</p>
+  </div>
+</div>
+
 <div class="card">
-  <table>
-    <thead>
-      <tr><th>Timestamp (Unix)</th><th>Actor</th><th>Action</th><th>Target</th><th>Details</th></tr>
-    </thead>
-    <tbody>
-      {% for row in entries %}
-      <tr>
-        <td><code>{{ row.ts }}</code></td>
-        <td>{{ row.actor }}</td>
-        <td><code>{{ row.action }}</code></td>
-        <td><code>{{ row.target_id }}</code></td>
-        <td><code>{{ row.detail_json }}</code></td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+  <div class="card-head">
+    <h2 class="card-title">Activity History ({{ entries.len() }})</h2>
+    <div class="toolbar">
+      <input id="audit-search" type="search" placeholder="Search actor, action, target, details...">
+      <select id="audit-category-filter" aria-label="Filter by category">
+        <option value="all">All Categories</option>
+        <option value="client">Client</option>
+        <option value="forward">Forward</option>
+        <option value="admin">Admin</option>
+        <option value="settings">Settings</option>
+      </select>
+    </div>
+  </div>
+
+  {% if entries.is_empty() %}
+  <div class="empty-state">
+    <p class="empty-state-title">No audit entries recorded</p>
+    <p class="empty-state-desc">Client, forward, password, and policy changes will appear here automatically.</p>
+  </div>
+  {% else %}
+  <div class="table-wrap">
+    <table id="audit-table">
+      <thead>
+        <tr>
+          <th>Timestamp</th>
+          <th>Actor</th>
+          <th>Action</th>
+          <th>Target</th>
+          <th>Details</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in entries %}
+        <tr
+          data-search="{{ row.ts_human }} {{ row.actor }} {{ row.action }} {{ row.target_id }} {{ row.detail_json }}"
+          data-category="{{ row.action_category }}"
+        >
+          <td class="mono small muted" title="Unix epoch: {{ row.ts }}">{{ row.ts_human }}</td>
+          <td>{{ row.actor }}</td>
+          <td>
+            {% if row.action_category == "client" %}
+              <span class="badge b-accent">{{ row.action }}</span>
+            {% else if row.action_category == "forward" %}
+              <span class="badge b-ok">{{ row.action }}</span>
+            {% else if row.action_category == "admin" %}
+              <span class="badge b-warn">{{ row.action }}</span>
+            {% else %}
+              <span class="badge b-purple">{{ row.action }}</span>
+            {% endif %}
+          </td>
+          <td>{% if !row.target_id.is_empty() %}<code>{{ row.target_id }}</code>{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+          <td><code class="detail-json" title="{{ row.detail_json }}">{{ row.detail_json }}</code></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
 </div>
 {% endblock %}

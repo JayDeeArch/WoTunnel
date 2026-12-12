@@ -15,6 +15,7 @@ pub const MAX_UDP_PAYLOAD: usize = 65_507;
 pub const HEARTBEAT_INTERVAL_SECS: u16 = 15;
 pub const HEARTBEAT_TIMEOUT_SECS: u64 = 45;
 pub const DATA_OPEN_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_UDP_IDLE_SECS: u32 = 60;
 
 pub mod capabilities {
     pub const PROXY_PROTO: u32 = 1 << 0;
@@ -30,6 +31,14 @@ pub enum Proto {
 }
 
 impl Proto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Both => "both",
+        }
+    }
+
     pub fn includes_tcp(self) -> bool {
         matches!(self, Self::Tcp | Self::Both)
     }
@@ -46,11 +55,7 @@ impl Proto {
 
 impl fmt::Display for Proto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Tcp => f.write_str("tcp"),
-            Self::Udp => f.write_str("udp"),
-            Self::Both => f.write_str("both"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -61,6 +66,22 @@ pub enum ProxyProtocol {
     Off,
     V1,
     V2,
+}
+
+impl ProxyProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+}
+
+impl fmt::Display for ProxyProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

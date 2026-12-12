@@ -1,47 +1,182 @@
 {% extends "base.html" %}
 {% block title %}Dashboard — PortLink{% endblock %}
 {% block content %}
-<h1>Dashboard</h1>
-<div class="grid">
-  <div class="card">
-    <div class="stat-label">Clients Online</div>
-    <div class="stat-val" id="stat-clients">{{ clients_online }} / {{ clients_total }}</div>
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Dashboard</h1>
+    <p class="page-subtitle">Real-time control plane telemetry and tunnel overview</p>
   </div>
-  <div class="card">
-    <div class="stat-label">Active TCP Conns</div>
-    <div class="stat-val" id="stat-tcp">{{ active_tcp_conns }}</div>
+  <div class="header-actions">
+    <span id="sse-indicator" class="badge b-ok"><span class="dot pulse"></span>Live</span>
+    <a class="btn secondary sm" href="/clients">+ New Client</a>
+    <a class="btn sm" href="/forwards">+ New Forward</a>
   </div>
-  <div class="card">
-    <div class="stat-label">Active UDP Flows</div>
-    <div class="stat-val" id="stat-udp">{{ active_udp_flows }}</div>
+</div>
+
+<div class="kpi-grid">
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Clients Online</span>
+      <span class="kpi-icon ok" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/></svg>
+      </span>
+    </div>
+    <div class="kpi-value" id="stat-clients">{{ clients_online }} / {{ clients_total }}</div>
+    <progress id="stat-clients-meter" class="meter" value="{{ clients_online }}" max="{% if clients_total > 0 %}{{ clients_total }}{% else %}1{% endif %}"></progress>
   </div>
-  <div class="card">
-    <div class="stat-label">Total Traffic (RX / TX)</div>
-    <div class="stat-val" id="stat-bytes" style="font-size:1.25rem;">{{ total_rx_bytes }} B / {{ total_tx_bytes }} B</div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Active Forwards</span>
+      <span class="kpi-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3"/><path d="m15 9 6-6"/></svg>
+      </span>
+    </div>
+    <div class="kpi-value" id="stat-forwards">{{ forwards_active }} / {{ forwards_total }}</div>
+    <progress id="stat-forwards-meter" class="meter" value="{{ forwards_active }}" max="{% if forwards_total > 0 %}{{ forwards_total }}{% else %}1{% endif %}"></progress>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Active Sessions</span>
+      <span class="kpi-icon warn" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      </span>
+    </div>
+    <div class="kpi-value">
+      <span id="stat-tcp">{{ active_tcp_conns }}</span>
+      <span class="muted small">TCP</span>
+      &middot;
+      <span id="stat-udp">{{ active_udp_flows }}</span>
+      <span class="muted small">UDP</span>
+    </div>
+    <div class="kpi-sub">Concurrent TCP connections &amp; UDP flows</div>
+  </div>
+
+  <div class="card kpi-card">
+    <div class="kpi-top">
+      <span class="kpi-label">Total Traffic</span>
+      <span class="kpi-icon purple" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>
+      </span>
+    </div>
+    <div class="kpi-value kpi-value-sm">
+      <span id="stat-rx">{{ total_rx_human }}</span>
+      <span class="muted small">RX</span>
+      /
+      <span id="stat-tx">{{ total_tx_human }}</span>
+      <span class="muted small">TX</span>
+    </div>
+    <div class="kpi-sub">Cumulative since server startup</div>
   </div>
 </div>
 
 <div class="card">
-  <h2>Server Identity</h2>
-  <p>Control address: <code>{{ control_addr }}</code></p>
-  <p>TLS SPKI Fingerprint: <code>{{ spki_fingerprint }}</code></p>
+  <div class="card-head">
+    <div>
+      <h2 class="card-title">Server Identity</h2>
+      <p class="card-desc">Pin the TLS SPKI fingerprint in <code>client.toml</code> for strict control-channel verification</p>
+    </div>
+  </div>
+  <div class="kv-list">
+    <div class="kv-row">
+      <span class="kv-key">Control Address</span>
+      <div class="kv-val">
+        <code id="ctrl-addr-val">{{ control_addr }}</code>
+        <button type="button" class="secondary sm" data-copy-target="ctrl-addr-val" data-copy-label="Control address copied">Copy</button>
+      </div>
+    </div>
+    <div class="kv-row">
+      <span class="kv-key">TLS SPKI Fingerprint</span>
+      <div class="kv-val">
+        <code id="spki-fp-val">{{ spki_fingerprint }}</code>
+        <button type="button" class="secondary sm" data-copy-target="spki-fp-val" data-copy-label="SPKI fingerprint copied">Copy</button>
+      </div>
+    </div>
+  </div>
 </div>
-{% endblock %}
-{% block scripts %}
-<script>
-function fmtBytes(b) {
-  if (b < 1024) return b + ' B';
-  if (b < 1048576) return (b / 1024).toFixed(1) + ' KiB';
-  if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MiB';
-  return (b / 1073741824).toFixed(2) + ' GiB';
-}
-const es = new EventSource('/api/v1/events');
-es.addEventListener('stats', (e) => {
-  const d = JSON.parse(e.data);
-  document.getElementById('stat-clients').textContent = d.clients_online + ' / ' + d.clients_total;
-  document.getElementById('stat-tcp').textContent = d.active_tcp_conns;
-  document.getElementById('stat-udp').textContent = d.active_udp_flows;
-  document.getElementById('stat-bytes').textContent = fmtBytes(d.total_rx_bytes) + ' / ' + fmtBytes(d.total_tx_bytes);
-});
-</script>
+
+<div class="two-col">
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">Clients</h2>
+      <a class="small" href="/clients">Manage all &rarr;</a>
+    </div>
+    {% if clients.is_empty() %}
+    <div class="empty-state">
+      <p class="empty-state-title">No clients registered yet</p>
+      <p class="empty-state-desc">Create a client to generate a token and connect a remote host.</p>
+    </div>
+    {% else %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Name</th><th>Status</th><th>RTT</th><th>IP</th></tr>
+        </thead>
+        <tbody>
+          {% for c in clients %}
+          <tr>
+            <td class="cell-title">{{ c.name }}</td>
+            <td>
+              {% if !c.enabled %}
+                <span class="badge b-muted"><span class="dot"></span>Disabled</span>
+              {% else if c.online %}
+                <span class="badge b-ok"><span class="dot pulse"></span>Online</span>
+              {% else %}
+                <span class="badge b-warn"><span class="dot"></span>Offline</span>
+              {% endif %}
+            </td>
+            <td class="mono">{% if c.online %}{{ c.rtt_ms }} ms{% else %}&mdash;{% endif %}</td>
+            <td class="mono muted">{{ c.last_ip }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2 class="card-title">Forward Rules</h2>
+      <a class="small" href="/forwards">Manage all &rarr;</a>
+    </div>
+    {% if forwards.is_empty() %}
+    <div class="empty-state">
+      <p class="empty-state-title">No forward rules configured</p>
+      <p class="empty-state-desc">Expose a TCP or UDP service through any connected client.</p>
+    </div>
+    {% else %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Rule</th><th>Endpoint</th><th>Status</th><th>Traffic</th></tr>
+        </thead>
+        <tbody>
+          {% for f in forwards %}
+          <tr>
+            <td>
+              <div class="cell-stack">
+                <span class="cell-title">{{ f.name }}</span>
+                <span class="cell-sub">{{ f.client_name }}</span>
+              </div>
+            </td>
+            <td>
+              <div class="cell-stack">
+                <span class="mono">:{{ f.public_port }} &rarr; {{ f.target_host }}:{{ f.target_port }}</span>
+                <span class="cell-sub">{{ f.proto }} on {{ f.bind_addr }}</span>
+              </div>
+            </td>
+            <td>
+              <span class="badge b-{{ f.status_kind }}"><span class="dot"></span>{{ f.status }}</span>
+            </td>
+            <td class="mono small">{{ f.rx_human }} / {{ f.tx_human }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+</div>
 {% endblock %}

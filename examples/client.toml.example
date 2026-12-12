@@ -1,0 +1,27 @@
+# Example PortLink client configuration
+# Copy to client.local.toml (git-ignored) and fill in your server details and client token.
+
+[client]
+server = "your-server.example.com:7000"
+token = "plk_CLIENTID_RANDOMSECRET"
+server_fingerprint = "sha256:YOUR_64_HEX_CHAR_SPKI_FINGERPRINT"
+worker_threads = 2
+dial_timeout_secs = 8
+exit_on_revoke = true
+log_format = "pretty"       # "pretty" or "json"
+
+[acl]
+# Default target ACL permits loopback and private LAN ranges while blocking
+# link-local and cloud metadata addresses.
+allow_targets = [
+  "127.0.0.0/8",
+  "::1/128",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "fc00::/7",
+]
+deny_targets = [
+  "169.254.0.0/16",
+  "fe80::/10",
+]

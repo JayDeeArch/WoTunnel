@@ -3,149 +3,81 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token }}">
   <title>{% block title %}PortLink{% endblock %}</title>
-  <style>
-    :root {
-      --bg: #0f172a;
-      --card: #1e293b;
-      --border: #334155;
-      --text: #e2e8f0;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --err: #ef4444;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-    header {
-      background: var(--card);
-      border-bottom: 1px solid var(--border);
-      padding: 0.75rem 1.5rem;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 1rem;
-      flex-wrap: wrap;
-    }
-    .brand { font-weight: 700; font-size: 1.1rem; color: var(--accent); text-decoration: none; }
-    nav { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; }
-    nav a {
-      color: var(--muted);
-      text-decoration: none;
-      font-size: 0.95rem;
-      padding: 0.25rem 0.5rem;
-      border-radius: 6px;
-    }
-    nav a:hover, nav a.active { color: var(--text); background: rgba(56, 189, 248, 0.12); }
-    main { max-width: 1180px; margin: 1.5rem auto; padding: 0 1.25rem; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 1rem 1.25rem;
-      margin-bottom: 1.25rem;
-    }
-    .stat-label { color: var(--muted); font-size: 0.85rem; }
-    .stat-val { font-size: 1.7rem; font-weight: 700; margin-top: 0.25rem; }
-    h1, h2 { margin: 0 0 0.9rem 0; font-weight: 600; }
-    h1 { font-size: 1.4rem; }
-    h2 { font-size: 1.1rem; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
-    th, td { text-align: left; padding: 0.6rem 0.5rem; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; font-size: 0.82rem; text-transform: uppercase; }
-    code, pre {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      background: #0b1120;
-      padding: 0.15rem 0.35rem;
-      border-radius: 4px;
-      font-size: 0.85rem;
-    }
-    pre { padding: 0.85rem; overflow-x: auto; border: 1px solid var(--border); }
-    .badge {
-      display: inline-block;
-      padding: 0.15rem 0.5rem;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 600;
-    }
-    .b-ok { background: rgba(34, 197, 94, 0.18); color: #4ade80; }
-    .b-warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
-    .b-err { background: rgba(239, 68, 68, 0.18); color: #f87171; }
-    .b-muted { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
-    input, select {
-      background: #0b1120;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 0.45rem 0.65rem;
-      font-size: 0.92rem;
-    }
-    button {
-      background: var(--accent);
-      color: #0f172a;
-      border: none;
-      border-radius: 6px;
-      padding: 0.45rem 0.85rem;
-      font-weight: 600;
-      cursor: pointer;
-      font-size: 0.88rem;
-    }
-    button.secondary { background: #334155; color: var(--text); }
-    button.danger { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239,68,68,0.4); }
-    .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: flex-end; }
-    .field { display: flex; flex-direction: column; gap: 0.25rem; }
-    .field label { font-size: 0.8rem; color: var(--muted); }
-    .msg { margin-top: 0.65rem; font-size: 0.9rem; }
-    .msg.err { color: #f87171; }
-    .msg.ok { color: #4ade80; }
-  </style>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%236366f1'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M9 16h14M18 10l6 6-6 6M14 22l-6-6 6-6' stroke='%23fff' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
-  <header>
-    <a class="brand" href="/">PortLink</a>
-    {% if logged_in %}
-    <nav>
-      <a href="/" class="{% if active_nav == "dashboard" %}active{% endif %}">Dashboard</a>
-      <a href="/clients" class="{% if active_nav == "clients" %}active{% endif %}">Clients</a>
-      <a href="/forwards" class="{% if active_nav == "forwards" %}active{% endif %}">Forwards</a>
-      <a href="/audit" class="{% if active_nav == "audit" %}active{% endif %}">Audit</a>
-      <a href="/settings" class="{% if active_nav == "settings" %}active{% endif %}">Settings</a>
-      <button class="secondary" onclick="logout()">Logout</button>
-    </nav>
-    {% endif %}
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">
+        <span class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12h14"/>
+            <path d="m13 6 6 6-6 6"/>
+            <path d="m11 18-6-6 6-6"/>
+          </svg>
+        </span>
+        <span>PortLink</span>
+      </a>
+      {% if logged_in %}
+      <nav class="nav-links" aria-label="Primary">
+        <a href="/" class="nav-link {% if active_nav == "dashboard" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+          <span>Dashboard</span>
+        </a>
+        <a href="/clients" class="nav-link {% if active_nav == "clients" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/><path d="M6 8h.01M6 17h.01"/></svg>
+          <span>Clients</span>
+        </a>
+        <a href="/forwards" class="nav-link {% if active_nav == "forwards" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3"/><path d="m15 9 6-6"/></svg>
+          <span>Forwards</span>
+        </a>
+        <a href="/audit" class="nav-link {% if active_nav == "audit" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
+          <span>Audit</span>
+        </a>
+        <a href="/settings" class="nav-link {% if active_nav == "settings" %}active{% endif %}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Settings</span>
+        </a>
+      </nav>
+      {% endif %}
+      <div class="topbar-actions">
+        <button id="theme-toggle" type="button" class="ghost icon-only" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+        </button>
+        {% if logged_in %}
+        <button id="logout-btn" type="button" class="secondary sm">Logout</button>
+        {% endif %}
+      </div>
+    </div>
   </header>
-  <main>
+
+  <main class="container">
     {% block content %}{% endblock %}
   </main>
-  <script>
-    window.CSRF_TOKEN = "{{ csrf_token }}";
-    async function api(url, method = 'GET', body = null) {
-      const opts = {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-      };
-      if (window.CSRF_TOKEN) opts.headers['X-CSRF-Token'] = window.CSRF_TOKEN;
-      if (body !== null) opts.body = JSON.stringify(body);
-      const res = await fetch(url, opts);
-      const text = await res.text();
-      let data = {};
-      try { data = text ? JSON.parse(text) : {}; } catch {}
-      if (!res.ok) throw new Error(data.error || text || ('HTTP ' + res.status));
-      return data;
-    }
-    async function logout() {
-      try { await api('/api/v1/auth/logout', 'POST'); } catch {}
-      location.href = '/login';
-    }
-  </script>
-  {% block scripts %}{% endblock %}
+
+  <dialog id="confirm-modal" class="modal">
+    <form method="dialog">
+      <div class="modal-header">
+        <h3 id="confirm-title" class="modal-title">Confirm Action</h3>
+        <button type="button" class="ghost sm" data-close-modal aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-message" class="muted"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="secondary" data-close-modal>Cancel</button>
+        <button id="confirm-ok" type="submit" value="confirm">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/assets/app.js" defer></script>
 </body>
 </html>

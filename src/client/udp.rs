@@ -7,7 +7,8 @@ use tokio::net::UdpSocket;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tracing::debug;
 
-use crate::client::acl::{AclResolveError, TargetAcl};
+use crate::client::acl::TargetAcl;
+use crate::client::{resolve_rule_target, send_open_err};
 use crate::proto::codec::{PrefixedStream, send_msg, udp_datagram_framed};
 use crate::proto::{MAX_UDP_PAYLOAD, OpenErrCode, OpenResponse, Rule};
 use crate::transport::MuxStream;
@@ -18,41 +19,12 @@ pub async fn handle_udp_open(
     acl: Arc<TargetAcl>,
 ) {
     if !rule.proto.includes_udp() {
-        let _ = send_msg(
-            &mut framed,
-            &OpenResponse::Err {
-                code: OpenErrCode::RuleNotFound,
-            },
-        )
-        .await;
+        send_open_err(&mut framed, OpenErrCode::RuleNotFound).await;
         return;
     }
 
-    let addrs = match acl
-        .resolve_and_filter(&rule.target_host, rule.target_port)
-        .await
-    {
-        Ok(addrs) => addrs,
-        Err(AclResolveError::DeniedByAcl { .. }) => {
-            let _ = send_msg(
-                &mut framed,
-                &OpenResponse::Err {
-                    code: OpenErrCode::DeniedByAcl,
-                },
-            )
-            .await;
-            return;
-        }
-        Err(AclResolveError::DnsFailed { .. }) => {
-            let _ = send_msg(
-                &mut framed,
-                &OpenResponse::Err {
-                    code: OpenErrCode::DnsFailed,
-                },
-            )
-            .await;
-            return;
-        }
+    let Some(addrs) = resolve_rule_target(&mut framed, &rule, &acl).await else {
+        return;
     };
 
     let target_addr = addrs[0];
@@ -65,26 +37,14 @@ pub async fn handle_udp_open(
         Ok(s) => s,
         Err(e) => {
             debug!(rule_id = %rule.id, error = %e, "failed binding ephemeral client UDP socket");
-            let _ = send_msg(
-                &mut framed,
-                &OpenResponse::Err {
-                    code: OpenErrCode::Refused,
-                },
-            )
-            .await;
+            send_open_err(&mut framed, OpenErrCode::Refused).await;
             return;
         }
     };
 
     if let Err(e) = sock.connect(target_addr).await {
         debug!(rule_id = %rule.id, %target_addr, error = %e, "failed connecting client UDP socket");
-        let _ = send_msg(
-            &mut framed,
-            &OpenResponse::Err {
-                code: OpenErrCode::Refused,
-            },
-        )
-        .await;
+        send_open_err(&mut framed, OpenErrCode::Refused).await;
         return;
     }
 

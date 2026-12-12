@@ -1,10 +1,15 @@
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
-use axum::http::HeaderMap;
+use axum::Json;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Redirect;
 use dashmap::DashMap;
 use rand::RngCore;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+
+use crate::server::web::AppState;
 
 const MAX_SESSIONS: usize = 64;
 const MAX_LOGIN_RATE_ENTRIES: usize = 4096;
@@ -203,10 +208,110 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 pub fn check_csrf(headers: &HeaderMap, session: &AdminSession) -> bool {
-    if let Some(hdr_tok) = headers.get("x-csrf-token").and_then(|v| v.to_str().ok())
-        && hdr_tok == session.csrf_token
-    {
-        return true;
+    let Some(hdr_tok) = headers.get("x-csrf-token").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let a = hdr_tok.as_bytes();
+    let b = session.csrf_token.as_bytes();
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+pub fn authenticate_page(st: &AppState, headers: &HeaderMap) -> Result<AdminSession, Redirect> {
+    let sid = extract_cookie(headers, SESSION_COOKIE_NAME).ok_or_else(|| Redirect::to("/login"))?;
+    st.sessions
+        .get_and_touch(&sid)
+        .ok_or_else(|| Redirect::to("/login"))
+}
+
+pub fn authenticate_api(
+    st: &AppState,
+    headers: &HeaderMap,
+    require_csrf: bool,
+) -> Result<AdminSession, (StatusCode, Json<serde_json::Value>)> {
+    let sid = extract_cookie(headers, SESSION_COOKIE_NAME).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "authentication required" })),
+        )
+    })?;
+    let session = st.sessions.get_and_touch(&sid).ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "session expired" })),
+        )
+    })?;
+    if require_csrf && !check_csrf(headers, &session) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "invalid or missing CSRF token" })),
+        ));
     }
-    false
+    Ok(session)
+}
+
+pub fn build_session_cookie(value: &str, max_age_secs: u64, behind_tls_proxy: bool) -> String {
+    let secure_attr = if behind_tls_proxy { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE_NAME}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}{secure_attr}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn cookie_extraction_and_csrf_verification() {
+        let store = SessionStore::default();
+        let session = store.create("admin");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("foo=bar; {SESSION_COOKIE_NAME}={}", session.id))
+                .unwrap(),
+        );
+        assert_eq!(
+            extract_cookie(&headers, SESSION_COOKIE_NAME).as_deref(),
+            Some(session.id.as_str())
+        );
+
+        assert!(!check_csrf(&headers, &session));
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        assert!(check_csrf(&headers, &session));
+
+        headers.insert("x-csrf-token", HeaderValue::from_static("wrong"));
+        assert!(!check_csrf(&headers, &session));
+    }
+
+    #[test]
+    fn login_rate_limiter_blocks_after_threshold_and_clears() {
+        let limiter = LoginRateLimiter::default();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for _ in 0..4 {
+            assert!(limiter.check_allowed(ip));
+            limiter.record_failure(ip);
+        }
+        assert!(limiter.check_allowed(ip));
+        limiter.record_failure(ip);
+        assert!(!limiter.check_allowed(ip));
+        limiter.clear(ip);
+        assert!(limiter.check_allowed(ip));
+    }
+
+    #[test]
+    fn session_cookie_sets_secure_only_behind_tls_proxy() {
+        let plain = build_session_cookie("abc", 60, false);
+        assert!(plain.contains("HttpOnly"));
+        assert!(plain.contains("SameSite=Strict"));
+        assert!(!plain.contains("; Secure"));
+
+        let tls = build_session_cookie("abc", 60, true);
+        assert!(tls.contains("; Secure"));
+    }
 }
