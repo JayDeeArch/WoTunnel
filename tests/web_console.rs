@@ -85,14 +85,7 @@ async fn web_assets_etag_fallbacks_snapshot_and_password_change() {
     let admin_pw = server.generated_admin_password.clone().unwrap();
 
     // 1. Embedded favicon.svg & conditional 304 caching
-    let icon = http_req(
-        server.web_addr,
-        "GET",
-        "/assets/favicon.svg",
-        &[],
-        None,
-    )
-    .await;
+    let icon = http_req(server.web_addr, "GET", "/assets/favicon.svg", &[], None).await;
     assert_eq!(icon.status, 200);
     assert!(icon.headers["content-type"].starts_with("image/svg+xml"));
     assert!(icon.body.contains("<svg"));
@@ -125,26 +118,12 @@ async fn web_assets_etag_fallbacks_snapshot_and_password_change() {
     assert_eq!(icon_weak_304.status, 304);
 
     // 2. Unauthenticated 401 snapshot & JSON/HTML 404 fallbacks
-    let unauth_snap = http_req(
-        server.web_addr,
-        "GET",
-        "/api/v1/snapshot",
-        &[],
-        None,
-    )
-    .await;
+    let unauth_snap = http_req(server.web_addr, "GET", "/api/v1/snapshot", &[], None).await;
     assert_eq!(unauth_snap.status, 401);
     let unauth_json: serde_json::Value = serde_json::from_str(&unauth_snap.body).unwrap();
     assert_eq!(unauth_json["code"], "unauthorized");
 
-    let api_v1_404 = http_req(
-        server.web_addr,
-        "GET",
-        "/api/v1/does-not-exist",
-        &[],
-        None,
-    )
-    .await;
+    let api_v1_404 = http_req(server.web_addr, "GET", "/api/v1/does-not-exist", &[], None).await;
     assert_eq!(api_v1_404.status, 404);
     let api_v1_json: serde_json::Value = serde_json::from_str(&api_v1_404.body).unwrap();
     assert_eq!(api_v1_json["code"], "not_found");
@@ -188,7 +167,10 @@ async fn web_assets_etag_fallbacks_snapshot_and_password_change() {
     .await;
     assert_eq!(snap.status, 200);
     let snap_json: serde_json::Value = serde_json::from_str(&snap.body).unwrap();
-    assert_eq!(snap_json["server"]["spki_fingerprint"], server.spki_fingerprint);
+    assert_eq!(
+        snap_json["server"]["spki_fingerprint"],
+        server.spki_fingerprint
+    );
     assert!(snap_json["dashboard"]["clients_total"].is_u64());
     assert!(snap_json["clients"].is_array());
     assert!(snap_json["forwards"].is_array());
