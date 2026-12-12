@@ -135,18 +135,12 @@ pub async fn api_change_password(
     CsrfSession(session): CsrfSession,
     Json(req): Json<ChangePasswordReq>,
 ) -> Result<Response, WebError> {
-    if req.new_password.len() < 8 {
+    if req.new_password.len() < 8 || req.new_password.len() > 1024 {
         return Err(WebError::bad_request(
-            "new password must be at least 8 characters",
+            "new password must be between 8 and 1024 characters",
         ));
     }
-    let Some(user) = st
-        .store
-        .get_admin_user(&session.username)
-        .await
-        .ok()
-        .flatten()
-    else {
+    let Some(user) = st.store.get_admin_user(&session.username).await? else {
         return Err(WebError::unauthorized("user not found"));
     };
     if !verify_password(req.current_password, user.password_hash).await {
@@ -159,7 +153,12 @@ pub async fn api_change_password(
         .update_admin_password(session.username.clone(), new_hash, session.username)
         .await?;
     st.sessions.invalidate_all();
-    Ok(Json(serde_json::json!({ "ok": true })).into_response())
+    let cookie = build_session_cookie("", 0, st.config.web.behind_tls_proxy);
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    Ok(resp)
 }
 
 // ============================================================================
