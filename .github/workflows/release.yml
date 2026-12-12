@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and attach binaries for (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: portlink-linux-x86_64
+            cargo_args: --release --locked
+            binary: portlink
+            archive: tar.gz
+          - os: ubuntu-latest
+            artifact: portlink-server-linux-x86_64
+            cargo_args: --release --locked --no-default-features --features server,mimalloc
+            binary: portlink
+            archive: tar.gz
+          - os: ubuntu-latest
+            artifact: portlink-client-linux-x86_64
+            cargo_args: --release --locked --no-default-features --features client
+            binary: portlink
+            archive: tar.gz
+          - os: windows-latest
+            artifact: portlink-client-windows-x86_64
+            cargo_args: --release --locked --no-default-features --features client
+            binary: portlink.exe
+            archive: zip
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.artifact }}
+
+      - name: Build release binary
+        run: cargo build ${{ matrix.cargo_args }}
+
+      - name: Package Linux archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist stage
+          cp "target/release/${{ matrix.binary }}" stage/
+          cp README.md stage/
+          tar -C stage -czf "dist/${{ matrix.artifact }}.tar.gz" .
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item "target/release/${{ matrix.binary }}" stage/
+          Copy-Item README.md stage/
+          Compress-Archive -Path stage/* -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --title "PortLink $RELEASE_TAG" \
+              --generate-notes
+          fi
