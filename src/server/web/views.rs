@@ -644,31 +644,16 @@ pub fn pick_available_public_port(
         return Some(preferred);
     }
     let start = preferred.max(1024);
-    for port in start..=u16::MAX {
-        if is_public_port_available(
+    (start..=u16::MAX).chain(1024..start).find(|&port| {
+        is_public_port_available(
             port,
             proto,
             bind_addr,
             existing_forwards,
             reserved_in_batch,
             policy,
-        ) {
-            return Some(port);
-        }
-    }
-    for port in 1024..start {
-        if is_public_port_available(
-            port,
-            proto,
-            bind_addr,
-            existing_forwards,
-            reserved_in_batch,
-            policy,
-        ) {
-            return Some(port);
-        }
-    }
-    None
+        )
+    })
 }
 
 fn is_public_port_available(
