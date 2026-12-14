@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::client::acl::TargetAcl;
+use crate::client::discovery::discover_local_services;
 use crate::client::tcp::handle_tcp_open;
 use crate::client::udp::handle_udp_open;
 use crate::common::backoff::Backoff;
@@ -17,8 +18,8 @@ use crate::proto::codec::{
     control_framed, data_header_framed, recv_msg, recv_msg_required, send_msg, set_control_postauth,
 };
 use crate::proto::{
-    ControlMsg, HEARTBEAT_TIMEOUT_SECS, HelloErrCode, KickReason, MIN_PROTO_VER, OpenErrCode,
-    OpenRequest, PROTO_VER, Rule, RuleClientState, capabilities,
+    ControlMsg, DiscoveredService, HEARTBEAT_TIMEOUT_SECS, HelloErrCode, KickReason, MIN_PROTO_VER,
+    OpenErrCode, OpenRequest, PROTO_VER, Rule, RuleClientState, capabilities,
 };
 use crate::transport::tls_yamux::{build_client_tls_config, connect_tls_yamux};
 use crate::transport::{MuxSession, MuxStream};
@@ -128,6 +129,11 @@ async fn run_single_session(
         }
     };
 
+    let mut caps = capabilities::PROXY_PROTO;
+    if cfg.client.discovery_enabled {
+        caps |= capabilities::LOCAL_DISCOVERY;
+    }
+
     let mut framed = control_framed(control_stream);
     let hello = ControlMsg::Hello {
         proto_ver: PROTO_VER,
@@ -136,7 +142,7 @@ async fn run_single_session(
         client_version: env!("CARGO_PKG_VERSION").to_owned(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
-        capabilities: capabilities::PROXY_PROTO,
+        capabilities: caps,
     };
 
     if let Err(e) = send_msg(&mut framed, &hello).await {
@@ -222,6 +228,19 @@ async fn run_single_session(
         )
         .await;
     });
+
+    let discovery_task = if cfg.client.discovery_enabled {
+        let disc_acl = acl.clone();
+        let disc_tx = status_tx.clone();
+        let disc_cancel = session_cancel.clone();
+        let disc_interval = Duration::from_secs(cfg.client.discovery_interval_secs.max(1));
+        let include_udp = cfg.client.discovery_include_udp;
+        Some(tokio::spawn(async move {
+            run_discovery_loop(disc_acl, disc_tx, disc_interval, include_udp, disc_cancel).await;
+        }))
+    } else {
+        None
+    };
 
     let mut ping_seq: u64 = 0;
     let mut ping_tick = tokio::time::interval(Duration::from_secs(u64::from(heartbeat_secs)));
@@ -332,7 +351,60 @@ async fn run_single_session(
     session_cancel.cancel();
     let _ = mux.close().await;
     let _ = accept_task.await;
+    if let Some(task) = discovery_task {
+        let _ = task.await;
+    }
     outcome
+}
+
+async fn run_discovery_loop(
+    acl: Arc<TargetAcl>,
+    tx: mpsc::Sender<ControlMsg>,
+    interval: Duration,
+    include_udp: bool,
+    cancel: CancellationToken,
+) {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_sent: Option<Vec<DiscoveredService>> = None;
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tick.tick() => {
+                let scan_acl = acl.clone();
+                let services = match tokio::task::spawn_blocking(move || {
+                    discover_local_services(&scan_acl, include_udp)
+                })
+                .await
+                {
+                    Ok(list) => list,
+                    Err(e) => {
+                        debug!(error = %e, "local service discovery task failed");
+                        continue;
+                    }
+                };
+
+                let changed = last_sent.as_ref().is_none_or(|prev| prev != &services);
+                if changed {
+                    debug!(
+                        count = services.len(),
+                        "sending local service discovery propositions"
+                    );
+                    if tx
+                        .send(ControlMsg::DiscoveredServices {
+                            services: services.clone(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    last_sent = Some(services);
+                }
+            }
+        }
+    }
 }
 
 fn spawn_rule_acl_check(rule: Rule, acl: Arc<TargetAcl>, tx: mpsc::Sender<ControlMsg>) {

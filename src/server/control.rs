@@ -1,8 +1,9 @@
 use dashmap::DashMap;
 use rand::RngCore;
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpStream;
@@ -14,8 +15,8 @@ use crate::common::{canonicalize_ip, sockets, unix_timestamp_ms, unix_timestamp_
 use crate::config::{StaticClientConfig, hash_token, parse_client_token};
 use crate::proto::codec::{control_framed, recv_msg, send_msg, set_control_postauth};
 use crate::proto::{
-    ControlMsg, HEARTBEAT_INTERVAL_SECS, HEARTBEAT_TIMEOUT_SECS, HelloErrCode, KickReason,
-    PROTO_VER, Rule, RuleClientState,
+    ControlMsg, DiscoveredService, HEARTBEAT_INTERVAL_SECS, HEARTBEAT_TIMEOUT_SECS, HelloErrCode,
+    KickReason, MAX_DISCOVERED_SERVICES, PROTO_VER, Rule, RuleClientState, capabilities,
 };
 use crate::server::stats::ServerStats;
 use crate::server::store::{ClientRow, Store};
@@ -31,6 +32,7 @@ pub enum ServerEvent {
     ClientStatus { client_id: String, online: bool },
     RuleChanged { rule_id: String },
     ClientChanged { client_id: String },
+    ClientDiscoveryUpdated { client_id: String },
 }
 
 #[derive(Debug, Clone)]
@@ -76,15 +78,41 @@ pub struct SessionHandle {
     pub cmd_tx: mpsc::Sender<ControlMsg>,
     pub cancel: CancellationToken,
     pub rule_states: DashMap<String, RuleClientState>,
+    pub discovered_services: std::sync::RwLock<Vec<DiscoveredService>>,
+    pub discovery_updated_at: AtomicI64,
+    pub discovery_supported: bool,
     pub peer_ip: IpAddr,
     pub client_version: String,
     pub os: String,
+}
+
+impl SessionHandle {
+    pub fn discovered_services_snapshot(&self) -> Vec<DiscoveredService> {
+        self.discovered_services
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_discovered_services(&self, services: Vec<DiscoveredService>, updated_at: i64) {
+        if let Ok(mut guard) = self.discovered_services.write() {
+            *guard = services;
+        }
+        self.discovery_updated_at
+            .store(updated_at, Ordering::Relaxed);
+    }
+
+    pub fn discovery_updated_at(&self) -> Option<i64> {
+        let ts = self.discovery_updated_at.load(Ordering::Relaxed);
+        (ts > 0).then_some(ts)
+    }
 }
 
 pub struct SessionRegistry {
     pub sessions: DashMap<String, Arc<SessionHandle>>,
     pub auth_records: DashMap<String, ClientAuthRecord>,
     pub rules_by_client: DashMap<String, Vec<Rule>>,
+    pub dismissed_propositions: DashMap<String, HashSet<String>>,
     pub stats: Arc<ServerStats>,
     pub generation: AtomicU64,
     pub events: broadcast::Sender<ServerEvent>,
@@ -137,6 +165,7 @@ impl SessionRegistry {
             sessions: DashMap::new(),
             auth_records,
             rules_by_client: rules_map,
+            dismissed_propositions: DashMap::new(),
             stats,
             generation: AtomicU64::new(1),
             events,
@@ -153,6 +182,40 @@ impl SessionRegistry {
 
     pub fn get_session(&self, client_id: &str) -> Option<Arc<SessionHandle>> {
         self.sessions.get(client_id).map(|e| e.value().clone())
+    }
+
+    pub fn dismiss_proposition(&self, client_id: &str, key: String) {
+        let mut entry = self
+            .dismissed_propositions
+            .entry(client_id.to_owned())
+            .or_default();
+        if entry.len() < MAX_DISCOVERED_SERVICES * 2 {
+            entry.insert(key);
+        }
+        drop(entry);
+        self.emit(ServerEvent::ClientDiscoveryUpdated {
+            client_id: client_id.to_owned(),
+        });
+    }
+
+    pub fn undismiss_proposition(&self, client_id: &str, key: &str) {
+        if let Some(mut entry) = self.dismissed_propositions.get_mut(client_id) {
+            entry.remove(key);
+        }
+    }
+
+    pub fn reset_dismissed_propositions(&self, client_id: &str) {
+        self.dismissed_propositions.remove(client_id);
+        self.emit(ServerEvent::ClientDiscoveryUpdated {
+            client_id: client_id.to_owned(),
+        });
+    }
+
+    pub fn dismissed_keys(&self, client_id: &str) -> HashSet<String> {
+        self.dismissed_propositions
+            .get(client_id)
+            .map(|e| e.value().clone())
+            .unwrap_or_default()
     }
 
     pub fn upsert_client_auth(&self, record: ClientAuthRecord) {
@@ -178,6 +241,7 @@ impl SessionRegistry {
     pub fn remove_client(&self, client_id: &str) {
         self.auth_records.remove(client_id);
         self.rules_by_client.remove(client_id);
+        self.dismissed_propositions.remove(client_id);
         self.kick_client(client_id, KickReason::TokenRevoked);
         self.emit(ServerEvent::ClientChanged {
             client_id: client_id.to_owned(),
@@ -340,7 +404,7 @@ impl SessionRegistry {
             client_version,
             os,
             arch,
-            capabilities: _,
+            capabilities: client_caps,
         }) = hello_opt
         else {
             debug!(%peer_ip, "expected Hello as first control message");
@@ -408,6 +472,7 @@ impl SessionRegistry {
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlMsg>(64);
         let session_cancel = shutdown.child_token();
+        let discovery_supported = (client_caps & capabilities::LOCAL_DISCOVERY) != 0;
         let handle = Arc::new(SessionHandle {
             session_id: session_id.clone(),
             client_id: record.id.clone(),
@@ -415,6 +480,9 @@ impl SessionRegistry {
             cmd_tx,
             cancel: session_cancel.clone(),
             rule_states: DashMap::new(),
+            discovered_services: std::sync::RwLock::new(Vec::new()),
+            discovery_updated_at: AtomicI64::new(0),
+            discovery_supported,
             peer_ip,
             client_version: client_version.clone(),
             os: os.clone(),
@@ -458,6 +526,7 @@ impl SessionRegistry {
             %client_version,
             %os,
             %arch,
+            discovery_supported,
             "client session established"
         );
 
@@ -496,6 +565,18 @@ impl SessionRegistry {
                                     debug!(client_id = %record.id, %rule_id, ?state, "updated rule status");
                                     handle.rule_states.insert(rule_id.clone(), state);
                                     self.emit(ServerEvent::RuleChanged { rule_id });
+                                }
+                                ControlMsg::DiscoveredServices { services } => {
+                                    let sanitized = sanitize_discovered_services(services);
+                                    debug!(
+                                        client_id = %record.id,
+                                        count = sanitized.len(),
+                                        "received local service discovery propositions"
+                                    );
+                                    handle.set_discovered_services(sanitized, unix_timestamp_secs());
+                                    self.emit(ServerEvent::ClientDiscoveryUpdated {
+                                        client_id: record.id.clone(),
+                                    });
                                 }
                                 _ => {}
                             }
@@ -588,6 +669,62 @@ impl SessionRegistry {
         }
         Ok(rec)
     }
+}
+
+fn sanitize_discovered_services(services: Vec<DiscoveredService>) -> Vec<DiscoveredService> {
+    let mut out = Vec::with_capacity(services.len().min(MAX_DISCOVERED_SERVICES));
+    let mut seen = HashSet::new();
+    for svc in services {
+        if out.len() >= MAX_DISCOVERED_SERVICES {
+            break;
+        }
+        let target_host = truncate_clean(&svc.target_host, 128);
+        if svc.target_port == 0 || target_host.is_empty() {
+            continue;
+        }
+        let bind_addr = truncate_clean(&svc.bind_addr, 128);
+        let suggested_name = truncate_clean(&svc.suggested_name, 64);
+        let process_name = svc
+            .process_name
+            .as_deref()
+            .map(|s| truncate_clean(s, 64))
+            .filter(|s| !s.is_empty());
+        let key = crate::proto::proposition_key(svc.proto, &target_host, svc.target_port);
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(DiscoveredService {
+            proto: svc.proto,
+            bind_addr: if bind_addr.is_empty() {
+                target_host.clone()
+            } else {
+                bind_addr
+            },
+            target_host,
+            target_port: svc.target_port,
+            suggested_public_port: if svc.suggested_public_port == 0 {
+                svc.target_port
+            } else {
+                svc.suggested_public_port
+            },
+            suggested_name: if suggested_name.is_empty() {
+                format!("{}-{}", svc.proto.as_str(), svc.target_port)
+            } else {
+                suggested_name
+            },
+            process_name,
+            pid: svc.pid,
+        });
+    }
+    out
+}
+
+fn truncate_clean(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
 }
 
 fn new_session_id() -> String {

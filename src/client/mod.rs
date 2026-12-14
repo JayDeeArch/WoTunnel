@@ -1,5 +1,6 @@
 pub mod acl;
 pub mod check;
+pub mod discovery;
 pub mod session;
 pub mod tcp;
 pub mod udp;

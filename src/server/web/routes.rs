@@ -43,6 +43,7 @@ fn pages_router() -> Router<Arc<AppState>> {
         .route("/login", get(pages::page_login))
         .route("/", get(pages::page_dashboard))
         .route("/clients", get(pages::page_clients))
+        .route("/clients/{id}", get(pages::page_client_detail))
         .route("/forwards", get(pages::page_forwards))
         .route("/https", get(pages::page_https))
         .route("/audit", get(pages::page_audit))
@@ -66,6 +67,18 @@ fn api_router() -> Router<Arc<AppState>> {
             patch(api::api_update_client).delete(api::api_delete_client),
         )
         .route("/clients/{id}/rotate-token", post(api::api_rotate_token))
+        .route(
+            "/clients/{id}/propositions",
+            get(api::api_client_propositions),
+        )
+        .route(
+            "/clients/{id}/propositions/accept",
+            post(api::api_accept_proposition),
+        )
+        .route(
+            "/clients/{id}/propositions/dismiss",
+            post(api::api_dismiss_proposition),
+        )
         .route(
             "/forwards",
             get(api::api_list_forwards).post(api::api_create_forward),

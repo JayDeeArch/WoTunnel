@@ -14,7 +14,7 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::config::PortPolicy;
-use crate::proto::{Proto, ProxyProtocol};
+use crate::proto::{Proto, ProxyProtocol, proposition_key};
 use crate::server::control::ClientAuthRecord;
 use crate::server::forward::ForwardInput;
 use crate::server::https_proxy::HttpsRouteInput;
@@ -25,8 +25,9 @@ use crate::server::web::auth::{
 };
 use crate::server::web::error::WebError;
 use crate::server::web::views::{
-    PortSettingsDto, compute_console_snapshot, compute_dashboard_snapshot,
-    compute_https_route_status, compute_rule_status, effective_port_policy, effective_port_specs,
+    PortSettingsDto, compute_client_propositions, compute_console_snapshot,
+    compute_dashboard_snapshot, compute_https_route_status, compute_rule_status,
+    effective_port_policy, effective_port_specs, format_utc_timestamp, pick_available_public_port,
     render_client_toml, runtime_reserved_ports,
 };
 
@@ -193,6 +194,7 @@ struct ClientApiDto {
     last_seen_at: Option<i64>,
     last_ip: Option<String>,
     version: Option<String>,
+    propositions_count: usize,
 }
 
 pub async fn api_list_clients(
@@ -200,10 +202,14 @@ pub async fn api_list_clients(
     AuthSession(_session): AuthSession,
 ) -> Result<Response, WebError> {
     let rows = st.store.list_clients().await?;
+    let forwards = st.store.list_forwards().await?;
+    let policy = effective_port_policy(&st).await.ok();
     let out: Vec<ClientApiDto> = rows
         .into_iter()
         .map(|c| {
             let cs = st.stats.client(&c.id);
+            let (_, propositions_count, _) =
+                compute_client_propositions(&st, &c.id, &forwards, policy.as_ref());
             ClientApiDto {
                 id: c.id,
                 name: c.name,
@@ -213,6 +219,7 @@ pub async fn api_list_clients(
                 last_seen_at: c.last_seen_at,
                 last_ip: c.last_ip,
                 version: c.version,
+                propositions_count,
             }
         })
         .collect();
@@ -303,6 +310,188 @@ pub async fn api_delete_client(
     st.https_proxy.remove_client_routes(&id).await;
     st.store.delete_client(id.clone(), session.username).await?;
     st.registry.remove_client(&id);
+    Ok(Json(serde_json::json!({ "ok": true })).into_response())
+}
+
+pub async fn api_client_propositions(
+    State(st): State<Arc<AppState>>,
+    AuthSession(_session): AuthSession,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    let Some(client) = st.store.get_client(&id).await? else {
+        return Err(WebError::not_found(format!("client '{id}' not found")));
+    };
+    let forwards = st.store.list_forwards().await?;
+    let policy = effective_port_policy(&st).await.ok();
+    let session = st.registry.get_session(&id);
+    let online = session.is_some();
+    let discovery_supported = session.as_ref().is_some_and(|s| s.discovery_supported);
+    let updated_at = session.as_ref().and_then(|s| s.discovery_updated_at());
+    let updated_human = updated_at
+        .map(format_utc_timestamp)
+        .unwrap_or_else(|| "—".into());
+    let (propositions, available_count, dismissed_count) =
+        compute_client_propositions(&st, &id, &forwards, policy.as_ref());
+
+    Ok(Json(serde_json::json!({
+        "client_id": client.id,
+        "client_name": client.name,
+        "online": online,
+        "discovery_supported": discovery_supported,
+        "updated_at": updated_at,
+        "updated_human": updated_human,
+        "available_count": available_count,
+        "dismissed_count": dismissed_count,
+        "propositions": propositions,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct AcceptPropositionReq {
+    proto: Proto,
+    target_host: String,
+    target_port: u16,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default = "default_bind_ip")]
+    bind_addr: IpAddr,
+    public_port: Option<u16>,
+    #[serde(default)]
+    proxy_protocol: ProxyProtocol,
+    #[serde(default)]
+    allow_cidrs: Vec<IpNet>,
+    max_conns: Option<u32>,
+    udp_idle_secs: Option<u32>,
+    #[serde(default)]
+    unbind_when_offline: bool,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+pub async fn api_accept_proposition(
+    State(st): State<Arc<AppState>>,
+    CsrfSession(session): CsrfSession,
+    Path(id): Path<String>,
+    Json(req): Json<AcceptPropositionReq>,
+) -> Result<Response, WebError> {
+    if st.store.get_client(&id).await?.is_none() {
+        return Err(WebError::not_found(format!("client '{id}' not found")));
+    }
+    let target_host = req.target_host.trim().to_owned();
+    if req.target_port == 0 || target_host.is_empty() {
+        return Err(WebError::bad_request(
+            "target_host and target_port must be valid",
+        ));
+    }
+
+    let policy = effective_port_policy(&st)
+        .await
+        .map_err(WebError::internal)?;
+    let forwards = st.store.list_forwards().await?;
+    let public_port = match req.public_port {
+        Some(p) => p,
+        None => {
+            let preferred = if req.target_port >= 1024 {
+                req.target_port
+            } else {
+                10_000u16.saturating_add(req.target_port)
+            };
+            pick_available_public_port(
+                preferred,
+                req.proto,
+                req.bind_addr,
+                &forwards,
+                &[],
+                Some(&policy),
+            )
+            .ok_or_else(|| {
+                WebError::bad_request(
+                    "no available public port matches the current server port policy",
+                )
+            })?
+        }
+    };
+
+    let name = req
+        .name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}-{}", req.proto.as_str(), req.target_port));
+
+    let input = ForwardInput {
+        client_id: id.clone(),
+        name,
+        proto: req.proto,
+        bind_addr: req.bind_addr,
+        public_port,
+        target_host: target_host.clone(),
+        target_port: req.target_port,
+        proxy_protocol: req.proxy_protocol,
+        allow_cidrs: req.allow_cidrs,
+        max_conns: req.max_conns,
+        udp_idle_secs: req.udp_idle_secs,
+        unbind_when_offline: req.unbind_when_offline,
+        enabled: req.enabled,
+    };
+
+    let row = st
+        .forward_manager
+        .add_forward_live(&st.store, &policy, input, &session.username, &st.shutdown)
+        .await?;
+    let key = proposition_key(req.proto, &target_host, req.target_port);
+    st.registry.undismiss_proposition(&id, &key);
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "id": row.id,
+            "name": row.name,
+            "proto": row.proto,
+            "bind_addr": row.bind_addr,
+            "public_port": row.public_port,
+            "target_host": row.target_host,
+            "target_port": row.target_port,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DismissPropositionReq {
+    #[serde(default)]
+    reset: bool,
+    proto: Option<Proto>,
+    target_host: Option<String>,
+    target_port: Option<u16>,
+}
+
+pub async fn api_dismiss_proposition(
+    State(st): State<Arc<AppState>>,
+    CsrfSession(_session): CsrfSession,
+    Path(id): Path<String>,
+    Json(req): Json<DismissPropositionReq>,
+) -> Result<Response, WebError> {
+    if st.store.get_client(&id).await?.is_none() {
+        return Err(WebError::not_found(format!("client '{id}' not found")));
+    }
+    if req.reset {
+        st.registry.reset_dismissed_propositions(&id);
+        return Ok(Json(serde_json::json!({ "ok": true, "reset": true })).into_response());
+    }
+    let (Some(proto), Some(host), Some(port)) = (req.proto, req.target_host, req.target_port)
+    else {
+        return Err(WebError::bad_request(
+            "proto, target_host, and target_port are required unless reset is true",
+        ));
+    };
+    if port == 0 || host.trim().is_empty() {
+        return Err(WebError::bad_request(
+            "target_host and target_port must be valid",
+        ));
+    }
+    let key = proposition_key(proto, &host, port);
+    st.registry.dismiss_proposition(&id, key);
     Ok(Json(serde_json::json!({ "ok": true })).into_response())
 }
 
