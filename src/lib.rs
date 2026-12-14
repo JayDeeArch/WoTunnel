@@ -3,6 +3,7 @@
 pub mod common;
 pub mod config;
 pub mod proto;
+pub mod service;
 pub mod transport;
 
 #[cfg(feature = "client")]

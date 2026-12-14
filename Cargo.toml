@@ -1,12 +1,14 @@
 [package]
 name = "portlink"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Lightweight, multithreaded reverse TCP/UDP port forwarder"
 readme = "README.md"
 repository = "https://github.com/JayDeeArch/WoTunnel"
 license = "MIT OR Apache-2.0"
+keywords = ["port-forward", "reverse-proxy", "tunnel", "tcp", "udp"]
+categories = ["command-line-utilities", "network-programming"]
 
 [features]
 default = ["server", "client", "mimalloc"]
@@ -61,6 +63,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 ulid = { version = "1", optional = true }
 webpki-roots = "0.26"
 yamux = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
 
 [dev-dependencies]
 proptest = "1"

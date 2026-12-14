@@ -28,6 +28,27 @@ cargo build --release --no-default-features --features client
 
 The binary is at `target/release/portlink` on Linux or `target/release/portlink.exe` on Windows.
 
+## Install or update from a package
+
+PortLink is published as a Cargo package on crates.io, and tagged releases also attach standalone binaries to GitHub Releases. Install it with Cargo and update it later with the same command plus `--force`:
+
+```sh
+# Full build (Linux server and client)
+cargo install portlink --locked
+
+# Client-only build (Windows or Linux)
+cargo install portlink --locked --no-default-features --features client
+
+# Update an existing installation to the latest published release
+cargo install portlink --locked --force
+```
+
+On Windows, update a client-only installation with:
+
+```powershell
+cargo install portlink --locked --force --no-default-features --features client
+```
+
 ## Run a server
 
 Start from [examples/server.toml.example](examples/server.toml.example) or create `server.toml`:
@@ -88,6 +109,32 @@ The client initiates the connection to the server, so it does not need an inboun
 
 Once the client appears online, open **Forwards** in the web UI to add, edit, filter, toggle, or delete rules live. Choose TCP, UDP, or both; a public bind address and port on the server; optional source CIDR restrictions; PROXY protocol (v1/v2); and the target host and port reachable from the client. The server binds the public listener and pushes the rule to the client without a restart. Confirm the selected public port is permitted by the server port policy (editable under **Settings**) and is reachable through your firewall.
 
+## Run as a service (auto-start at boot)
+
+PortLink can install itself with the operating system service manager so it starts automatically at boot and restarts if it exits. The service name defaults to `portlink`; pass `--name` to run additional instances (for example `--name portlink-client`). Available controls are `install`, `uninstall`, `start`, `stop`, `restart`, and `status`.
+
+Linux (systemd), run as root or with `sudo`:
+
+```sh
+sudo portlink service install --mode server --config /etc/portlink/server.toml
+sudo portlink service status
+sudo portlink service restart
+sudo portlink service uninstall
+```
+
+This writes `/etc/systemd/system/portlink.service`, enables it for boot (`WantedBy=multi-user.target`), and starts it immediately with automatic restart. The server unit grants `CAP_NET_BIND_SERVICE` so privileged ports work; output is captured by the systemd journal (`journalctl -u portlink`).
+
+Windows (run PowerShell as Administrator):
+
+```powershell
+portlink.exe service install --mode client --config C:\ProgramData\PortLink\client.toml
+portlink.exe service status
+portlink.exe service restart
+portlink.exe service uninstall
+```
+
+This registers an automatically starting Windows service that runs as `LocalSystem` and restarts after failures. When started as a service, PortLink sets its working directory to the config file's directory, so absolute paths are still recommended inside the config. Services have no attached console, so use `portlink client check --config ...` for interactive diagnostics.
+
 ## Built-in HTTPS reverse proxy (tunneled web services)
 
 PortLink includes an optional built-in HTTPS reverse proxy that terminates TLS 1.2/1.3 on `:443` (with optional `:80` → HTTPS `308` redirects) and routes incoming HTTP/1.1 and WebSocket traffic by `Host` / SNI hostname (exact domains like `app.example.com` or single-level wildcards like `*.example.com`) to any connected client:
@@ -122,6 +169,7 @@ Unauthenticated health endpoints are available at `/healthz` and `/readyz`; Prom
 - `src/common/`, `src/proto/`, `src/transport/` — shared networking utilities, wire protocol, and TLS 1.3 + yamux transport
 - `src/client/` — NAT-friendly reverse-tunnel client (`--features client`)
 - `src/server/` — control plane, TCP/UDP forwarders, built-in HTTPS reverse proxy (`https_proxy.rs`), SQLite store, and modular web console (`src/server/web/`) (`--features server`)
+- `src/service/` — service installation and management for systemd (Linux) and Windows Service Control Manager
 - `templates/` and `static/` — Askama HTML templates and embedded CSS/JS assets served with strict CSP
 - `migrations/` — SQLite schema migrations
 - `deploy/` — Caddy, Nginx, Dockerfile, and Docker Compose HTTPS reverse-proxy setups
@@ -139,3 +187,5 @@ cargo check --no-default-features --features server
 ```
 
 The full server and integration suite runs on Linux CI. Windows CI checks, lints, and tests the client-only build. Dependency advisories, licenses, bans, and sources are checked with `cargo-deny`. See [AGENTS.md](AGENTS.md) for repository contribution guidelines and [portlink-plan.md](portlink-plan.md) for the architecture and roadmap.
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the platform archives, publishes the GitHub Release, and publishes the `portlink` crate to crates.io (skipping versions that are already published). Configure either a repository secret named `CARGO_REGISTRY_TOKEN` with a crates.io API token, or crates.io Trusted Publishing for this repository and the `release.yml` workflow.
