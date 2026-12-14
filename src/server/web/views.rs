@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::Ordering;
 
-use crate::config::PortPolicy;
+use crate::config::{PortPolicy, ips_conflict};
 use crate::proto::{Proto, ProxyProtocol, RuleClientState};
 use crate::server::forward::RuleRuntimeState;
+use crate::server::store::ForwardRow;
 use crate::server::web::AppState;
 
 /// Shared shell state passed to every Askama page template extending `base.html`.
@@ -56,6 +57,7 @@ pub struct DashboardSnapshot {
     pub forwards_total: usize,
     pub https_routes_active: usize,
     pub https_routes_total: usize,
+    pub propositions_total: usize,
     pub active_tcp_conns: u64,
     pub active_udp_flows: u64,
     pub total_rx_bytes: u64,
@@ -72,6 +74,24 @@ pub struct PortSettingsDto {
 }
 
 #[derive(Clone, Serialize)]
+pub struct PropositionView {
+    pub key: String,
+    pub client_id: String,
+    pub proto: Proto,
+    pub bind_addr: String,
+    pub target_host: String,
+    pub target_port: u16,
+    pub proposed_public_port: u16,
+    pub suggested_name: String,
+    pub process_name: String,
+    pub pid: Option<u32>,
+    pub pid_label: String,
+    pub already_forwarded: bool,
+    pub existing_forward_id: Option<String>,
+    pub existing_public_port: Option<u16>,
+}
+
+#[derive(Clone, Serialize)]
 pub struct ClientView {
     pub id: String,
     pub name: String,
@@ -84,6 +104,12 @@ pub struct ClientView {
     pub last_seen_human: String,
     pub forwards_count: usize,
     pub https_routes_count: usize,
+    pub discovery_supported: bool,
+    pub discovery_updated_at: Option<i64>,
+    pub discovery_updated_human: String,
+    pub propositions_count: usize,
+    pub dismissed_propositions_count: usize,
+    pub propositions: Vec<PropositionView>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_human: String,
@@ -262,6 +288,15 @@ pub async fn compute_dashboard_snapshot(st: &AppState) -> DashboardSnapshot {
         total_tx_bytes += tx;
     }
 
+    let policy = effective_port_policy(st).await.ok();
+    let propositions_total: usize = clients
+        .iter()
+        .map(|c| {
+            let (_, avail, _) = compute_client_propositions(st, &c.id, &forwards, policy.as_ref());
+            avail
+        })
+        .sum();
+
     DashboardSnapshot {
         clients_online,
         clients_total,
@@ -269,6 +304,7 @@ pub async fn compute_dashboard_snapshot(st: &AppState) -> DashboardSnapshot {
         forwards_total,
         https_routes_active,
         https_routes_total,
+        propositions_total,
         active_tcp_conns,
         active_udp_flows,
         total_rx_bytes,
@@ -283,6 +319,16 @@ pub async fn compute_console_snapshot(st: &AppState) -> ConsoleSnapshot {
     let client_rows = st.store.list_clients().await.unwrap_or_default();
     let forward_rows = st.store.list_forwards().await.unwrap_or_default();
     let https_rows = st.store.list_https_routes().await.unwrap_or_default();
+    let policy = effective_port_policy(st).await.ok();
+
+    let mut per_client_props: HashMap<String, (Vec<PropositionView>, usize, usize)> =
+        HashMap::with_capacity(client_rows.len());
+    let mut propositions_total = 0usize;
+    for c in &client_rows {
+        let computed = compute_client_propositions(st, &c.id, &forward_rows, policy.as_ref());
+        propositions_total += computed.1;
+        per_client_props.insert(c.id.clone(), computed);
+    }
 
     let client_names: HashMap<String, String> = client_rows
         .iter()
@@ -430,12 +476,20 @@ pub async fn compute_console_snapshot(st: &AppState) -> ConsoleSnapshot {
             if online {
                 clients_online += 1;
             }
-            let session_os = st
-                .registry
-                .get_session(&c.id)
+            let session = st.registry.get_session(&c.id);
+            let session_os = session
+                .as_ref()
                 .map(|s| s.os.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "—".into());
+            let discovery_supported = session.as_ref().is_some_and(|s| s.discovery_supported);
+            let discovery_updated_at = session.as_ref().and_then(|s| s.discovery_updated_at());
+            let discovery_updated_human = discovery_updated_at
+                .map(format_utc_timestamp)
+                .unwrap_or_else(|| "—".into());
+            let (propositions, propositions_count, dismissed_propositions_count) = per_client_props
+                .remove(&c.id)
+                .unwrap_or_else(|| (Vec::new(), 0, 0));
             let last_seen_human = c
                 .last_seen_at
                 .map(format_utc_timestamp)
@@ -456,6 +510,12 @@ pub async fn compute_console_snapshot(st: &AppState) -> ConsoleSnapshot {
                 last_seen_human,
                 forwards_count,
                 https_routes_count,
+                discovery_supported,
+                discovery_updated_at,
+                discovery_updated_human,
+                propositions_count,
+                dismissed_propositions_count,
+                propositions,
                 rx_bytes,
                 tx_bytes,
                 rx_human: format_bytes(rx_bytes),
@@ -471,6 +531,7 @@ pub async fn compute_console_snapshot(st: &AppState) -> ConsoleSnapshot {
         forwards_total: forwards.len(),
         https_routes_active,
         https_routes_total: https_routes.len(),
+        propositions_total,
         active_tcp_conns,
         active_udp_flows,
         total_rx_bytes,
@@ -487,6 +548,156 @@ pub async fn compute_console_snapshot(st: &AppState) -> ConsoleSnapshot {
         forwards,
         https_routes,
     }
+}
+
+pub fn compute_client_propositions(
+    st: &AppState,
+    client_id: &str,
+    all_forwards: &[ForwardRow],
+    policy: Option<&PortPolicy>,
+) -> (Vec<PropositionView>, usize, usize) {
+    let Some(session) = st.registry.get_session(client_id) else {
+        return (Vec::new(), 0, 0);
+    };
+    let discovered = session.discovered_services_snapshot();
+    if discovered.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+
+    let dismissed = st.registry.dismissed_keys(client_id);
+    let mut dismissed_count = 0usize;
+    let mut available_count = 0usize;
+    let mut reserved_in_batch: Vec<(u16, Proto)> = Vec::new();
+    let default_bind = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+    let mut out = Vec::with_capacity(discovered.len());
+    for svc in discovered {
+        let key = svc.proposition_key();
+        if dismissed.contains(&key) {
+            dismissed_count += 1;
+            continue;
+        }
+
+        let existing = all_forwards.iter().find(|f| {
+            f.client_id == client_id
+                && f.target_port == svc.target_port
+                && f.proto.overlaps(svc.proto)
+                && hosts_match_local(&f.target_host, &svc.target_host)
+        });
+
+        let (already_forwarded, existing_forward_id, existing_public_port, proposed_public_port) =
+            if let Some(f) = existing {
+                (true, Some(f.id.clone()), Some(f.public_port), f.public_port)
+            } else {
+                available_count += 1;
+                let picked = pick_available_public_port(
+                    svc.suggested_public_port,
+                    svc.proto,
+                    default_bind,
+                    all_forwards,
+                    &reserved_in_batch,
+                    policy,
+                )
+                .unwrap_or(svc.suggested_public_port);
+                reserved_in_batch.push((picked, svc.proto));
+                (false, None, None, picked)
+            };
+
+        let pid_label = svc.pid.map(|p| format!("PID {p}")).unwrap_or_default();
+        out.push(PropositionView {
+            key,
+            client_id: client_id.to_owned(),
+            proto: svc.proto,
+            bind_addr: svc.bind_addr,
+            target_host: svc.target_host,
+            target_port: svc.target_port,
+            proposed_public_port,
+            suggested_name: svc.suggested_name,
+            process_name: svc.process_name.unwrap_or_default(),
+            pid: svc.pid,
+            pid_label,
+            already_forwarded,
+            existing_forward_id,
+            existing_public_port,
+        });
+    }
+
+    (out, available_count, dismissed_count)
+}
+
+pub fn pick_available_public_port(
+    preferred: u16,
+    proto: Proto,
+    bind_addr: IpAddr,
+    existing_forwards: &[ForwardRow],
+    reserved_in_batch: &[(u16, Proto)],
+    policy: Option<&PortPolicy>,
+) -> Option<u16> {
+    if is_public_port_available(
+        preferred,
+        proto,
+        bind_addr,
+        existing_forwards,
+        reserved_in_batch,
+        policy,
+    ) {
+        return Some(preferred);
+    }
+    let start = preferred.max(1024);
+    (start..=u16::MAX).chain(1024..start).find(|&port| {
+        is_public_port_available(
+            port,
+            proto,
+            bind_addr,
+            existing_forwards,
+            reserved_in_batch,
+            policy,
+        )
+    })
+}
+
+fn is_public_port_available(
+    port: u16,
+    proto: Proto,
+    bind_addr: IpAddr,
+    existing_forwards: &[ForwardRow],
+    reserved_in_batch: &[(u16, Proto)],
+    policy: Option<&PortPolicy>,
+) -> bool {
+    if port == 0 {
+        return false;
+    }
+    if let Some(p) = policy
+        && !p.is_allowed(port)
+    {
+        return false;
+    }
+    if existing_forwards.iter().any(|f| {
+        f.enabled
+            && f.public_port == port
+            && f.proto.overlaps(proto)
+            && ips_conflict(f.bind_addr, bind_addr)
+    }) {
+        return false;
+    }
+    if reserved_in_batch
+        .iter()
+        .any(|&(rp, rproto)| rp == port && rproto.overlaps(proto))
+    {
+        return false;
+    }
+    true
+}
+
+fn hosts_match_local(a: &str, b: &str) -> bool {
+    let na = a.trim().to_ascii_lowercase();
+    let nb = b.trim().to_ascii_lowercase();
+    if na == nb {
+        return true;
+    }
+    let is_loop =
+        |s: &str| s == "localhost" || s.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    is_loop(&na) && is_loop(&nb)
 }
 
 pub fn compute_rule_status(st: &AppState, rule_id: &str, client_id: &str, enabled: bool) -> String {

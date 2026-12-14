@@ -211,6 +211,22 @@ mod tests {
         set_control_postauth(&mut client);
         let got_sync: ControlMsg = recv_msg_required(&mut client).await.unwrap();
         assert_eq!(got_sync, sync);
+
+        let disc = ControlMsg::DiscoveredServices {
+            services: vec![crate::proto::DiscoveredService {
+                proto: Proto::Tcp,
+                bind_addr: std::net::Ipv4Addr::UNSPECIFIED.to_string(),
+                target_host: std::net::Ipv4Addr::LOCALHOST.to_string(),
+                target_port: 8080,
+                suggested_public_port: 8080,
+                suggested_name: "nginx-8080".into(),
+                process_name: Some("nginx".into()),
+                pid: Some(4242),
+            }],
+        };
+        send_msg(&mut client, &disc).await.unwrap();
+        let got_disc: ControlMsg = recv_msg_required(&mut server).await.unwrap();
+        assert_eq!(got_disc, disc);
     }
 
     #[tokio::test]

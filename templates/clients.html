@@ -107,7 +107,7 @@
           >
             <td>
               <div class="cell-stack">
-                <span class="cell-title">{{ c.name }}</span>
+                <a class="cell-title client-link" href="/clients/{{ c.id }}">{{ c.name }}</a>
                 <span class="cell-sub">
                   <code>{{ c.id }}</code>
                   <button type="button" class="ghost xs" data-copy-text="{{ c.id }}" data-copy-label="Client ID copied">Copy ID</button>
@@ -127,6 +127,9 @@
             <td class="mono small">
               <span>{{ c.forwards_count }} fwd</span>
               {% if c.https_routes_count > 0 %}<span class="muted"> &middot; {{ c.https_routes_count }} https</span>{% endif %}
+              {% if c.propositions_count > 0 %}
+                <a href="/clients/{{ c.id }}#client-propositions-panel" class="status-chip chip-accent prop-inline-chip">{{ c.propositions_count }} proposed</a>
+              {% endif %}
             </td>
             <td>
               <div class="cell-stack">
@@ -150,6 +153,7 @@
             </td>
             <td>
               <div class="cell-actions">
+                <a href="/clients/{{ c.id }}" class="btn secondary sm">Inspect{% if c.propositions_count > 0 %} ({{ c.propositions_count }}){% endif %}</a>
                 <button type="button" class="secondary sm" data-client-action="rename" data-id="{{ c.id }}" data-name="{{ c.name }}">Rename</button>
                 <button type="button" class="secondary sm" data-client-action="rotate" data-id="{{ c.id }}" data-name="{{ c.name }}">Rotate Key</button>
                 <button type="button" class="danger sm" data-client-action="delete" data-id="{{ c.id }}" data-name="{{ c.name }}">Delete</button>
@@ -163,6 +167,203 @@
     {% endif %}
   </div>
 </section>
+
+<section class="glass-panel" id="clients-propositions-section">
+  <div class="card-head">
+    <div>
+      <h2 class="card-title">Discovered Local Services &amp; Forwarding Propositions (<span id="clients-props-total">{{ propositions_total }}</span>)</h2>
+      <p class="card-desc">Each connected client reports only its own locally running listening services (never scanning other network devices), grouped into a dedicated section per client connection.</p>
+    </div>
+  </div>
+
+  <div id="clients-propositions-container">
+    {% if clients.is_empty() %}
+    <div class="empty-state">
+      <p class="empty-state-title">No client connections yet</p>
+      <p class="empty-state-desc">Once a client connects, its locally running services will appear here as port-forwarding propositions.</p>
+    </div>
+    {% else %}
+    <div class="prop-cards-grid">
+      {% for c in clients %}
+      {% if c.online || !c.propositions.is_empty() %}
+      <article class="prop-card" data-prop-client-id="{{ c.id }}">
+        <div class="prop-card-head">
+          <div>
+            <div class="cell-actions">
+              <a class="cell-title client-link" href="/clients/{{ c.id }}">{{ c.name }}</a>
+              <span class="status-chip chip-accent">{{ c.propositions_count }} proposed</span>
+            </div>
+            <p class="cell-sub mono">Last scan: {{ c.discovery_updated_human }} &middot; {{ c.os }}</p>
+          </div>
+          <div class="cell-actions">
+            {% if c.dismissed_propositions_count > 0 %}
+            <button type="button" class="ghost sm" data-prop-action="reset-dismissed" data-client-id="{{ c.id }}">Restore {{ c.dismissed_propositions_count }} dismissed</button>
+            {% endif %}
+            <a href="/clients/{{ c.id }}#client-propositions-panel" class="btn secondary sm">Open Client Section &rarr;</a>
+          </div>
+        </div>
+        {% if c.propositions.is_empty() %}
+        <p class="muted small">
+          {% if c.discovery_supported %}No local listening services proposed for this connection yet.{% else %}Local discovery not reported by this client.{% endif %}
+        </p>
+        {% else %}
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Local Service</th>
+                <th>Proposed Route</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for p in c.propositions %}
+              <tr>
+                <td>
+                  <div class="cell-stack">
+                    <span class="cell-title">{{ p.suggested_name }}</span>
+                    <span class="cell-sub mono">
+                      {% if !p.process_name.is_empty() %}{{ p.process_name }}{% else %}local listener{% endif %}
+                      {% if !p.pid_label.is_empty() %} &middot; {{ p.pid_label }}{% endif %}
+                    </span>
+                  </div>
+                </td>
+                <td>
+                  <div class="route-flow">
+                    <span class="proto-tag">{{ p.proto }}</span>
+                    <code>:{{ p.proposed_public_port }}</code>
+                    <span class="route-arrow">&rarr;</span>
+                    <code>{{ p.target_host }}:{{ p.target_port }}</code>
+                  </div>
+                </td>
+                <td>
+                  {% if p.already_forwarded %}
+                    <span class="status-chip chip-ok"><span class="pulse-dot"></span>Forwarded</span>
+                  {% else %}
+                    <span class="status-chip chip-accent"><span class="dot"></span>Proposed</span>
+                  {% endif %}
+                </td>
+                <td>
+                  <div class="cell-actions">
+                    {% if p.already_forwarded %}
+                      <a href="/forwards" class="btn secondary sm">Manage</a>
+                    {% else %}
+                      <button
+                        type="button"
+                        class="btn-primary sm"
+                        data-prop-action="accept"
+                        data-client-id="{{ c.id }}"
+                        data-client-name="{{ c.name }}"
+                        data-name="{{ p.suggested_name }}"
+                        data-proto="{{ p.proto }}"
+                        data-pub="{{ p.proposed_public_port }}"
+                        data-thost="{{ p.target_host }}"
+                        data-tport="{{ p.target_port }}"
+                      >Forward :{{ p.proposed_public_port }}</button>
+                      <button
+                        type="button"
+                        class="secondary sm"
+                        data-prop-action="customize"
+                        data-client-id="{{ c.id }}"
+                        data-client-name="{{ c.name }}"
+                        data-name="{{ p.suggested_name }}"
+                        data-proto="{{ p.proto }}"
+                        data-pub="{{ p.proposed_public_port }}"
+                        data-thost="{{ p.target_host }}"
+                        data-tport="{{ p.target_port }}"
+                      >Customize</button>
+                      <button
+                        type="button"
+                        class="ghost sm"
+                        data-prop-action="dismiss"
+                        data-client-id="{{ c.id }}"
+                        data-proto="{{ p.proto }}"
+                        data-thost="{{ p.target_host }}"
+                        data-tport="{{ p.target_port }}"
+                      >Dismiss</button>
+                    {% endif %}
+                  </div>
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+      </article>
+      {% endif %}
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+</section>
+
+<dialog id="prop-accept-modal" class="modal modal-lg">
+  <form id="prop-accept-form">
+    <div class="modal-header">
+      <div>
+        <h3 class="modal-title">Accept Port Forwarding Proposition</h3>
+        <p class="card-desc">Review or customize public port, bind address, and source CIDR restrictions before binding live</p>
+      </div>
+      <button type="button" class="ghost icon-only" data-close-modal aria-label="Close">&times;</button>
+    </div>
+    <div class="modal-body form-stack">
+      <input id="pa-client-id" type="hidden">
+      <input id="pa-client-name" type="hidden">
+      <div class="route-preview-box">
+        <span class="preview-badge">PROPOSED ROUTE PREVIEW</span>
+        <div id="pa-route-preview" class="preview-flow mono">0.0.0.0:8080 (TCP) &rarr; node &rarr; localhost:8080</div>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="pa-name">Rule Name</label>
+          <input id="pa-name" required>
+        </div>
+        <div class="field">
+          <label for="pa-proto">Protocol</label>
+          <select id="pa-proto">
+            <option value="tcp">TCP</option>
+            <option value="udp">UDP</option>
+            <option value="both">Both (TCP + UDP)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="pa-bind">Public Bind IP</label>
+          <input id="pa-bind" value="0.0.0.0" required>
+        </div>
+        <div class="field">
+          <label for="pa-pub">Public Port</label>
+          <input id="pa-pub" type="number" min="1" max="65535" required>
+        </div>
+        <div class="field">
+          <label for="pa-thost">Local Target Host</label>
+          <input id="pa-thost" required>
+        </div>
+        <div class="field">
+          <label for="pa-tport">Local Target Port</label>
+          <input id="pa-tport" type="number" min="1" max="65535" required>
+        </div>
+      </div>
+      <div class="field">
+        <div class="label-row">
+          <label for="pa-allow-cidrs">Allowed Source CIDRs</label>
+          <div class="mini-chips">
+            <button type="button" class="mini-chip" data-cidr-target="pa-allow-cidrs" data-cidr-val="">Any IP</button>
+            <button type="button" class="mini-chip" data-cidr-target="pa-allow-cidrs" data-cidr-val="127.0.0.0/8">Loopback</button>
+            <button type="button" class="mini-chip" data-cidr-target="pa-allow-cidrs" data-cidr-val="192.168.0.0/16, 10.0.0.0/8">Private LAN</button>
+          </div>
+        </div>
+        <input id="pa-allow-cidrs" placeholder="203.0.113.8/32, 198.51.100.0/24 (blank = public)">
+      </div>
+      <div id="pa-msg" class="msg"></div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="secondary" data-close-modal>Cancel</button>
+      <button type="submit" class="btn-primary">Create Forward Live</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="rename-client-modal" class="modal">
   <form id="rename-client-form">

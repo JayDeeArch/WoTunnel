@@ -679,7 +679,7 @@
             el('tr', {}, [
               el('td', {}, [
                 el('div', { className: 'cell-stack' }, [
-                  el('span', { className: 'cell-title', text: c.name }),
+                  el('a', { className: 'cell-title client-link', href: `/clients/${encodeURIComponent(c.id)}`, text: c.name }),
                   el('span', { className: 'cell-sub mono', text: c.last_ip }),
                 ]),
               ]),
@@ -801,9 +801,19 @@
       {},
       snap.clients.map((c) => {
         const state = !c.enabled ? 'disabled' : c.online ? 'online' : 'offline';
+        const clientHref = `/clients/${encodeURIComponent(c.id)}`;
         const routesCell = [el('span', { text: `${c.forwards_count} fwd` })];
         if (c.https_routes_count > 0) {
           routesCell.push(el('span', { className: 'muted', text: ` · ${c.https_routes_count} https` }));
+        }
+        if (c.propositions_count > 0) {
+          routesCell.push(
+            el('a', {
+              href: `${clientHref}#client-propositions-panel`,
+              className: 'status-chip chip-accent prop-inline-chip',
+              text: `${c.propositions_count} proposed`,
+            })
+          );
         }
         return el(
           'tr',
@@ -814,7 +824,7 @@
           [
             el('td', {}, [
               el('div', { className: 'cell-stack' }, [
-                el('span', { className: 'cell-title', text: c.name }),
+                el('a', { className: 'cell-title client-link', href: clientHref, text: c.name }),
                 el('span', { className: 'cell-sub' }, [
                   el('code', { text: c.id }),
                   el('button', {
@@ -856,6 +866,11 @@
             ]),
             el('td', {}, [
               el('div', { className: 'cell-actions' }, [
+                el('a', {
+                  href: clientHref,
+                  className: 'btn secondary sm',
+                  text: c.propositions_count > 0 ? `Inspect (${c.propositions_count})` : 'Inspect',
+                }),
                 el('button', { type: 'button', className: 'secondary sm', 'data-client-action': 'rename', 'data-id': c.id, 'data-name': c.name, text: 'Rename' }),
                 el('button', { type: 'button', className: 'secondary sm', 'data-client-action': 'rotate', 'data-id': c.id, 'data-name': c.name, text: 'Rotate Key' }),
                 el('button', { type: 'button', className: 'danger sm', 'data-client-action': 'delete', 'data-id': c.id, 'data-name': c.name, text: 'Delete' }),
@@ -886,6 +901,364 @@
       ])
     );
     applyClientFilters();
+  }
+
+  function buildPropositionRow(c, p, includeBindCol) {
+    const procLabel = p.process_name ? p.process_name : 'local listener';
+    const subText = p.pid_label ? `${procLabel} · ${p.pid_label}` : procLabel;
+    const statusChip = p.already_forwarded
+      ? makeStatusChip('ok', includeBindCol ? `Forwarded on :${p.proposed_public_port}` : 'Forwarded', true)
+      : makeStatusChip('accent', 'Proposed', false);
+
+    const actions = p.already_forwarded
+      ? [el('a', { href: '/forwards', className: 'btn secondary sm', text: includeBindCol ? 'Manage Rule' : 'Manage' })]
+      : [
+          el('button', {
+            type: 'button',
+            className: 'btn-primary sm',
+            'data-prop-action': 'accept',
+            'data-client-id': c.id,
+            'data-client-name': c.name,
+            'data-name': p.suggested_name,
+            'data-proto': p.proto,
+            'data-pub': String(p.proposed_public_port),
+            'data-thost': p.target_host,
+            'data-tport': String(p.target_port),
+            text: `Forward :${p.proposed_public_port}`,
+          }),
+          el('button', {
+            type: 'button',
+            className: 'secondary sm',
+            'data-prop-action': 'customize',
+            'data-client-id': c.id,
+            'data-client-name': c.name,
+            'data-name': p.suggested_name,
+            'data-proto': p.proto,
+            'data-pub': String(p.proposed_public_port),
+            'data-thost': p.target_host,
+            'data-tport': String(p.target_port),
+            text: 'Customize',
+          }),
+          el('button', {
+            type: 'button',
+            className: 'ghost sm',
+            'data-prop-action': 'dismiss',
+            'data-client-id': c.id,
+            'data-proto': p.proto,
+            'data-thost': p.target_host,
+            'data-tport': String(p.target_port),
+            text: 'Dismiss',
+          }),
+        ];
+
+    const cells = [
+      el('td', {}, [
+        el('div', { className: 'cell-stack' }, [
+          el('span', { className: 'cell-title', text: p.suggested_name }),
+          el('span', { className: 'cell-sub mono', text: subText }),
+        ]),
+      ]),
+      el('td', {}, [
+        el('div', { className: 'route-flow' }, [
+          el('span', { className: 'proto-tag', text: p.proto }),
+          el('code', { text: `:${p.proposed_public_port}` }),
+          el('span', { className: 'route-arrow', text: '→' }),
+          el('code', { text: `${p.target_host}:${p.target_port}` }),
+        ]),
+      ]),
+    ];
+    if (includeBindCol) {
+      cells.push(el('td', { className: 'mono small muted', text: p.bind_addr }));
+    }
+    cells.push(el('td', {}, [statusChip]));
+    cells.push(el('td', {}, [el('div', { className: 'cell-actions' }, actions)]));
+
+    return el(
+      'tr',
+      {
+        'data-prop-search': `${p.suggested_name} ${p.process_name} ${p.proto} ${p.target_host} ${p.target_port} ${p.proposed_public_port} ${p.bind_addr}`,
+      },
+      cells
+    );
+  }
+
+  function renderClientsPropositionsSection(snap) {
+    const wrap = document.getElementById('clients-propositions-container');
+    if (!wrap) return;
+    const totalEl = document.getElementById('clients-props-total');
+    if (totalEl) totalEl.textContent = String(snap.dashboard.propositions_total || 0);
+
+    const activeClients = (snap.clients || []).filter((c) => c.online || (c.propositions && c.propositions.length > 0));
+    if (!activeClients.length) {
+      wrap.replaceChildren(
+        el('div', { className: 'empty-state' }, [
+          el('p', { className: 'empty-state-title', text: 'No active client propositions yet' }),
+          el('p', { className: 'empty-state-desc', text: 'Once a client connects, its locally running listening services will appear here in a section dedicated to that client.' }),
+        ])
+      );
+      return;
+    }
+
+    const cards = activeClients.map((c) => {
+      const clientHref = `/clients/${encodeURIComponent(c.id)}`;
+      const headRight = [];
+      if (c.dismissed_propositions_count > 0) {
+        headRight.push(
+          el('button', {
+            type: 'button',
+            className: 'ghost sm',
+            'data-prop-action': 'reset-dismissed',
+            'data-client-id': c.id,
+            text: `Restore ${c.dismissed_propositions_count} dismissed`,
+          })
+        );
+      }
+      headRight.push(
+        el('a', {
+          href: `${clientHref}#client-propositions-panel`,
+          className: 'btn secondary sm',
+          text: 'Open Client Section →',
+        })
+      );
+
+      const props = c.propositions || [];
+      const body = !props.length
+        ? el('p', {
+            className: 'muted small',
+            text: c.discovery_supported
+              ? 'No local listening services proposed for this connection yet.'
+              : 'Local discovery not reported by this client.',
+          })
+        : el('div', { className: 'table-wrap' }, [
+            el('table', {}, [
+              el('thead', {}, [
+                el('tr', {}, [
+                  el('th', { text: 'Local Service' }),
+                  el('th', { text: 'Proposed Route' }),
+                  el('th', { text: 'Status' }),
+                  el('th', { text: 'Actions' }),
+                ]),
+              ]),
+              el('tbody', {}, props.map((p) => buildPropositionRow(c, p, false))),
+            ]),
+          ]);
+
+      return el('article', { className: 'prop-card', 'data-prop-client-id': c.id }, [
+        el('div', { className: 'prop-card-head' }, [
+          el('div', {}, [
+            el('div', { className: 'cell-actions' }, [
+              el('a', { className: 'cell-title client-link', href: clientHref, text: c.name }),
+              el('span', { className: 'status-chip chip-accent', text: `${c.propositions_count} proposed` }),
+            ]),
+            el('p', { className: 'cell-sub mono', text: `Last scan: ${c.discovery_updated_human} · ${c.os}` }),
+          ]),
+          el('div', { className: 'cell-actions' }, headRight),
+        ]),
+        body,
+      ]);
+    });
+
+    wrap.replaceChildren(el('div', { className: 'prop-cards-grid' }, cards));
+  }
+
+  function applyClientDetailPropFilter() {
+    const searchEl = document.getElementById('prop-search');
+    const q = (searchEl ? searchEl.value : '').trim().toLowerCase();
+    document.querySelectorAll('#client-propositions-table tbody tr[data-prop-search]').forEach((row) => {
+      const match = !q || (row.getAttribute('data-prop-search') || '').toLowerCase().includes(q);
+      row.classList.toggle('is-hidden', !match);
+    });
+  }
+
+  function renderClientDetailPage(snap) {
+    const root = document.getElementById('client-detail-root');
+    if (!root) return;
+    const cid = root.getAttribute('data-client-id');
+    const c = (snap.clients || []).find((it) => it.id === cid);
+    if (!c) return;
+
+    const nameEl = document.getElementById('cd-name');
+    if (nameEl) nameEl.textContent = c.name;
+    const statusWrap = document.getElementById('cd-status-wrap');
+    if (statusWrap) {
+      const stChip = !c.enabled
+        ? makeStatusChip('muted', 'Disabled', false)
+        : c.online
+          ? makeStatusChip('ok', `Online · ${c.rtt_ms} ms`, true)
+          : makeStatusChip('warn', 'Offline', false);
+      statusWrap.replaceChildren(
+        stChip,
+        el('span', { className: 'status-chip chip-accent', id: 'cd-props-chip', text: `${c.propositions_count} proposed` })
+      );
+    }
+
+    const toggleBtn = document.getElementById('cd-toggle-btn');
+    if (toggleBtn) {
+      toggleBtn.className = `toggle-switch ${c.enabled ? 'is-on' : ''}`;
+      toggleBtn.setAttribute('aria-checked', String(c.enabled));
+      toggleBtn.setAttribute('data-name', c.name);
+      toggleBtn.setAttribute('data-enabled', String(!c.enabled));
+    }
+    const renameBtn = document.getElementById('cd-rename-btn');
+    if (renameBtn) renameBtn.setAttribute('data-name', c.name);
+    const rotateBtn = document.getElementById('cd-rotate-btn');
+    if (rotateBtn) rotateBtn.setAttribute('data-name', c.name);
+
+    const agentEl = document.getElementById('cd-agent');
+    if (agentEl) agentEl.textContent = `${c.version} · ${c.os}`;
+    const ipEl = document.getElementById('cd-ip');
+    if (ipEl) ipEl.textContent = `${c.last_ip} · ${c.last_seen_human}`;
+    const routesEl = document.getElementById('cd-routes');
+    if (routesEl) routesEl.textContent = `${c.forwards_count} forwards · ${c.https_routes_count} HTTPS`;
+    const trafficEl = document.getElementById('cd-traffic');
+    if (trafficEl) trafficEl.textContent = `${c.rx_human} RX / ${c.tx_human} TX`;
+
+    const propsCountEl = document.getElementById('cd-props-count');
+    if (propsCountEl) propsCountEl.textContent = String(c.propositions_count);
+    const updatedEl = document.getElementById('cd-discovery-updated');
+    if (updatedEl) updatedEl.textContent = c.discovery_updated_human;
+
+    const toolbar = document.querySelector('#client-propositions-panel .toolbar');
+    const existingReset = document.getElementById('cd-reset-dismissed-btn');
+    if (c.dismissed_propositions_count > 0) {
+      if (existingReset) {
+        existingReset.textContent = `Restore ${c.dismissed_propositions_count} Dismissed`;
+      } else if (toolbar) {
+        toolbar.appendChild(
+          el('button', {
+            type: 'button',
+            className: 'secondary sm',
+            id: 'cd-reset-dismissed-btn',
+            'data-prop-action': 'reset-dismissed',
+            'data-client-id': c.id,
+            text: `Restore ${c.dismissed_propositions_count} Dismissed`,
+          })
+        );
+      }
+    } else if (existingReset) {
+      existingReset.remove();
+    }
+
+    const propsWrap = document.getElementById('client-propositions-container');
+    if (propsWrap) {
+      const props = c.propositions || [];
+      if (!c.online) {
+        propsWrap.replaceChildren(
+          el('div', { className: 'empty-state' }, [
+            el('p', { className: 'empty-state-title', text: 'Client node is offline' }),
+            el('p', { className: 'empty-state-desc', text: 'Start the PortLink client on this machine to automatically discover locally running listening services and send port-forwarding propositions.' }),
+          ])
+        );
+      } else if (!c.discovery_supported) {
+        propsWrap.replaceChildren(
+          el('div', { className: 'empty-state' }, [
+            el('p', { className: 'empty-state-title', text: 'Local service discovery is disabled or unsupported on this client' }),
+            el('p', { className: 'empty-state-desc', text: 'Enable discovery_enabled = true under [client] in client.toml to receive local port-forwarding propositions.' }),
+          ])
+        );
+      } else if (!props.length) {
+        propsWrap.replaceChildren(
+          el('div', { className: 'empty-state' }, [
+            el('p', { className: 'empty-state-title', text: 'No local service propositions available' }),
+            el('p', { className: 'empty-state-desc', text: 'When a local TCP or UDP service starts listening on this client machine, a port-forwarding proposition will appear here automatically.' }),
+          ])
+        );
+      } else {
+        propsWrap.replaceChildren(
+          el('div', { className: 'table-wrap' }, [
+            el('table', { id: 'client-propositions-table' }, [
+              el('thead', {}, [
+                el('tr', {}, [
+                  el('th', { text: 'Discovered Local Service' }),
+                  el('th', { text: 'Proposed Route' }),
+                  el('th', { text: 'Bind Address' }),
+                  el('th', { text: 'Status' }),
+                  el('th', { text: 'Actions' }),
+                ]),
+              ]),
+              el('tbody', {}, props.map((p) => buildPropositionRow(c, p, true))),
+            ]),
+          ])
+        );
+        applyClientDetailPropFilter();
+      }
+    }
+
+    const clientFwds = (snap.forwards || []).filter((f) => f.client_id === c.id);
+    const fwdsCountEl = document.getElementById('cd-forwards-count');
+    if (fwdsCountEl) fwdsCountEl.textContent = String(clientFwds.length);
+    const fwdsWrap = document.getElementById('cd-forwards-container');
+    if (fwdsWrap) {
+      if (!clientFwds.length) {
+        fwdsWrap.replaceChildren(
+          el('div', { className: 'empty-state' }, [
+            el('p', { className: 'empty-state-title', text: 'No forward rules for this client yet' }),
+            el('p', { className: 'empty-state-desc', text: 'Accept a proposition above or create a manual rule on the Forwards page.' }),
+          ])
+        );
+      } else {
+        fwdsWrap.replaceChildren(
+          el('div', { className: 'table-wrap' }, [
+            el('table', {}, [
+              el('thead', {}, [
+                el('tr', {}, [
+                  el('th', { text: 'Rule' }),
+                  el('th', { text: 'Route Flow' }),
+                  el('th', { text: 'Status' }),
+                  el('th', { text: 'Traffic' }),
+                  el('th', { text: 'Actions' }),
+                ]),
+              ]),
+              el(
+                'tbody',
+                {},
+                clientFwds.map((f) =>
+                  el('tr', {}, [
+                    el('td', { className: 'cell-title', text: f.name }),
+                    el('td', {}, [
+                      el('div', { className: 'route-flow' }, [
+                        el('span', { className: 'proto-tag', text: f.proto }),
+                        el('code', { text: `${f.bind_addr}:${f.public_port}` }),
+                        el('span', { className: 'route-arrow', text: '→' }),
+                        el('code', { text: `${f.target_host}:${f.target_port}` }),
+                      ]),
+                    ]),
+                    el('td', {}, [makeStatusChip(f.status_kind, f.status, f.status_kind === 'ok')]),
+                    el('td', { className: 'mono small muted', text: `${f.rx_human} / ${f.tx_human}` }),
+                    el('td', {}, [
+                      el('div', { className: 'cell-actions' }, [
+                        el(
+                          'button',
+                          {
+                            type: 'button',
+                            role: 'switch',
+                            'aria-checked': String(f.enabled),
+                            'aria-label': `Toggle forward ${f.name}`,
+                            className: `toggle-switch ${f.enabled ? 'is-on' : ''}`,
+                            'data-cd-fwd-action': 'toggle',
+                            'data-id': f.id,
+                            'data-enabled': String(!f.enabled),
+                          },
+                          [el('span', { className: 'toggle-knob' })]
+                        ),
+                        el('button', {
+                          type: 'button',
+                          className: 'danger sm',
+                          'data-cd-fwd-action': 'delete',
+                          'data-id': f.id,
+                          'data-name': f.name,
+                          text: 'Delete',
+                        }),
+                      ]),
+                    ]),
+                  ])
+                )
+              ),
+            ]),
+          ])
+        );
+      }
+    }
   }
 
   function syncClientSelect(selectId, clients) {
@@ -1208,6 +1581,8 @@
         renderDashboardTables(snap);
       } else if (PAGE === 'clients') {
         renderClientsTable(snap);
+        renderClientsPropositionsSection(snap);
+        renderClientDetailPage(snap);
       } else if (PAGE === 'forwards') {
         renderForwardsTable(snap);
       } else if (PAGE === 'https') {
@@ -1299,11 +1674,12 @@
         });
       }
       for (const c of cachedSnapshot.clients || []) {
+        const propNote = c.propositions_count > 0 ? ` · ${c.propositions_count} proposed` : '';
         items.push({
           title: `Node: ${c.name}`,
-          sub: `${c.online ? `Online (${c.rtt_ms}ms)` : 'Offline'} · ${c.last_ip}`,
+          sub: `${c.online ? `Online (${c.rtt_ms}ms)` : 'Offline'} · ${c.last_ip}${propNote}`,
           badge: 'NODE',
-          run: () => { location.href = '/clients'; },
+          run: () => { location.href = `/clients/${encodeURIComponent(c.id)}`; },
         });
       }
       for (const f of cachedSnapshot.forwards || []) {
@@ -1434,7 +1810,8 @@
   }
 
   const createClientForm = document.getElementById('create-client-form');
-  if (createClientForm) {
+  const clientDetailRoot = document.getElementById('client-detail-root');
+  if (createClientForm || clientDetailRoot) {
     let lastRawToken = '';
     let lastToml = '';
     let lastClientName = 'client';
@@ -1444,7 +1821,7 @@
     const dlTomlBtn = document.getElementById('download-toml-btn');
     const dismissTokenBtn = document.getElementById('dismiss-token-btn');
 
-    if (location.hash === '#new') {
+    if (createClientForm && location.hash === '#new') {
       const inp = document.getElementById('client-name');
       if (inp) inp.focus();
     }
@@ -1476,28 +1853,30 @@
       dismissTokenBtn.addEventListener('click', () => tokenBox.classList.add('is-hidden'));
     }
 
-    createClientForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const msg = document.getElementById('client-msg');
-      const nameInput = document.getElementById('client-name');
-      msg.textContent = '';
-      msg.className = 'msg';
-      try {
-        const res = await api('/api/v1/clients', 'POST', { name: nameInput.value.trim() });
-        revealToken(
-          res.client_toml,
-          res.token,
-          `Node "${res.name}" provisioned — save credentials now (shown once)`,
-          res.name
-        );
-        nameInput.value = '';
-        showToast(`Client node "${res.name}" created`, 'ok');
-        await refreshSnapshot();
-      } catch (err) {
-        msg.className = 'msg err';
-        msg.textContent = err.message;
-      }
-    });
+    if (createClientForm) {
+      createClientForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const msg = document.getElementById('client-msg');
+        const nameInput = document.getElementById('client-name');
+        msg.textContent = '';
+        msg.className = 'msg';
+        try {
+          const res = await api('/api/v1/clients', 'POST', { name: nameInput.value.trim() });
+          revealToken(
+            res.client_toml,
+            res.token,
+            `Node "${res.name}" provisioned — save credentials now (shown once)`,
+            res.name
+          );
+          nameInput.value = '';
+          showToast(`Client node "${res.name}" created`, 'ok');
+          await refreshSnapshot();
+        } catch (err) {
+          msg.className = 'msg err';
+          msg.textContent = err.message;
+        }
+      });
+    }
 
     const renameModal = document.getElementById('rename-client-modal');
     const renameForm = document.getElementById('rename-client-form');
@@ -1517,6 +1896,88 @@
       });
     }
 
+    const propModal = document.getElementById('prop-accept-modal');
+    const propForm = document.getElementById('prop-accept-form');
+
+    function updatePropPreview() {
+      const out = document.getElementById('pa-route-preview');
+      if (!out) return;
+      const bind = (document.getElementById('pa-bind').value || '0.0.0.0').trim();
+      const pub = (document.getElementById('pa-pub').value || '????').trim();
+      const proto = (document.getElementById('pa-proto').value || 'tcp').toUpperCase();
+      const nodeLabel = (document.getElementById('pa-client-name').value || 'node').trim();
+      const thost = (document.getElementById('pa-thost').value || 'localhost').trim();
+      const tport = (document.getElementById('pa-tport').value || '????').trim();
+      out.textContent = `${bind}:${pub} (${proto}) → ${nodeLabel} → ${thost}:${tport}`;
+    }
+
+    function openPropModal(data) {
+      if (!propModal || !propForm) return;
+      document.getElementById('pa-client-id').value = data.clientId || '';
+      document.getElementById('pa-client-name').value = data.clientName || 'node';
+      document.getElementById('pa-name').value = data.name || '';
+      document.getElementById('pa-proto').value = data.proto || 'tcp';
+      document.getElementById('pa-bind').value = '0.0.0.0';
+      document.getElementById('pa-pub').value = data.pub || '';
+      document.getElementById('pa-thost').value = data.thost || 'localhost';
+      document.getElementById('pa-tport').value = data.tport || '';
+      document.getElementById('pa-allow-cidrs').value = '';
+      const msg = document.getElementById('pa-msg');
+      if (msg) {
+        msg.textContent = '';
+        msg.className = 'msg';
+      }
+      updatePropPreview();
+      propModal.showModal();
+    }
+
+    if (propForm && propModal) {
+      ['pa-bind', 'pa-pub', 'pa-proto', 'pa-thost', 'pa-tport'].forEach((fid) => {
+        const node = document.getElementById(fid);
+        if (node) {
+          node.addEventListener('input', updatePropPreview);
+          node.addEventListener('change', updatePropPreview);
+        }
+      });
+
+      propForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const cid = document.getElementById('pa-client-id').value.trim();
+        const bindAddr = document.getElementById('pa-bind').value.trim();
+        const allowCidrs = parseList(document.getElementById('pa-allow-cidrs').value);
+        if (!isLoopbackBind(bindAddr) && allowCidrs.length === 0) {
+          const ok = await confirmAction({
+            title: 'Public Exposure Confirmation',
+            message:
+              'This proposed forward binds on a non-loopback address and accepts traffic from any source IP. Continue if the local service is secured for public access.',
+            confirmLabel: 'Create Public Forward',
+            danger: true,
+          });
+          if (!ok) return;
+        }
+        const msg = document.getElementById('pa-msg');
+        msg.textContent = '';
+        msg.className = 'msg';
+        try {
+          const res = await api(`/api/v1/clients/${encodeURIComponent(cid)}/propositions/accept`, 'POST', {
+            name: document.getElementById('pa-name').value.trim(),
+            proto: document.getElementById('pa-proto').value,
+            bind_addr: bindAddr,
+            public_port: Number(document.getElementById('pa-pub').value),
+            target_host: document.getElementById('pa-thost').value.trim(),
+            target_port: Number(document.getElementById('pa-tport').value),
+            allow_cidrs: allowCidrs,
+          });
+          propModal.close('confirm');
+          showToast(`Forward "${res.name}" created on :${res.public_port}`, 'ok');
+          await refreshSnapshot();
+        } catch (err) {
+          msg.className = 'msg err';
+          msg.textContent = err.message;
+        }
+      });
+    }
+
     document.addEventListener('click', async (e) => {
       const filterBtn = e.target.closest('[data-client-filter]');
       if (filterBtn) {
@@ -1525,6 +1986,96 @@
           b.classList.toggle('active', b === filterBtn)
         );
         applyClientFilters();
+        return;
+      }
+
+      const propBtn = e.target.closest('[data-prop-action]');
+      if (propBtn) {
+        const action = propBtn.getAttribute('data-prop-action');
+        const cid = propBtn.getAttribute('data-client-id');
+        try {
+          if (action === 'accept') {
+            const name = propBtn.getAttribute('data-name') || '';
+            const proto = propBtn.getAttribute('data-proto') || 'tcp';
+            const pub = Number(propBtn.getAttribute('data-pub'));
+            const thost = propBtn.getAttribute('data-thost') || 'localhost';
+            const tport = Number(propBtn.getAttribute('data-tport'));
+            const cname = propBtn.getAttribute('data-client-name') || cid;
+            const ok = await confirmAction({
+              title: 'Accept Port Forwarding Proposition',
+              message: `Bind public port :${pub} (${proto.toUpperCase()}) on 0.0.0.0 and forward to ${thost}:${tport} on "${cname}"?`,
+              confirmLabel: `Forward :${pub}`,
+              danger: false,
+            });
+            if (!ok) return;
+            const res = await api(`/api/v1/clients/${encodeURIComponent(cid)}/propositions/accept`, 'POST', {
+              name,
+              proto,
+              bind_addr: '0.0.0.0',
+              public_port: pub,
+              target_host: thost,
+              target_port: tport,
+              allow_cidrs: [],
+            });
+            showToast(`Forward "${res.name}" active on :${res.public_port}`, 'ok');
+            await refreshSnapshot();
+          } else if (action === 'customize') {
+            openPropModal({
+              clientId: cid,
+              clientName: propBtn.getAttribute('data-client-name') || '',
+              name: propBtn.getAttribute('data-name') || '',
+              proto: propBtn.getAttribute('data-proto') || 'tcp',
+              pub: propBtn.getAttribute('data-pub') || '',
+              thost: propBtn.getAttribute('data-thost') || 'localhost',
+              tport: propBtn.getAttribute('data-tport') || '',
+            });
+          } else if (action === 'dismiss') {
+            await api(`/api/v1/clients/${encodeURIComponent(cid)}/propositions/dismiss`, 'POST', {
+              proto: propBtn.getAttribute('data-proto') || 'tcp',
+              target_host: propBtn.getAttribute('data-thost') || '',
+              target_port: Number(propBtn.getAttribute('data-tport')),
+            });
+            showToast('Proposition dismissed', 'ok');
+            await refreshSnapshot();
+          } else if (action === 'reset-dismissed') {
+            await api(`/api/v1/clients/${encodeURIComponent(cid)}/propositions/dismiss`, 'POST', {
+              reset: true,
+            });
+            showToast('Restored dismissed propositions', 'ok');
+            await refreshSnapshot();
+          }
+        } catch (err) {
+          showToast(err.message, 'err');
+        }
+        return;
+      }
+
+      const cdFwdBtn = e.target.closest('[data-cd-fwd-action]');
+      if (cdFwdBtn) {
+        const action = cdFwdBtn.getAttribute('data-cd-fwd-action');
+        const fid = cdFwdBtn.getAttribute('data-id');
+        try {
+          if (action === 'toggle') {
+            const enabled = cdFwdBtn.getAttribute('data-enabled') === 'true';
+            await api(`/api/v1/forwards/${encodeURIComponent(fid)}/toggle`, 'POST', { enabled });
+            showToast(`Forward ${enabled ? 'enabled' : 'disabled'}`, 'ok');
+            await refreshSnapshot();
+          } else if (action === 'delete') {
+            const fname = cdFwdBtn.getAttribute('data-name') || fid;
+            const ok = await confirmAction({
+              title: 'Delete Forward Rule',
+              message: `Unbind and permanently delete forward rule "${fname}"?`,
+              confirmLabel: 'Delete Rule',
+              danger: true,
+            });
+            if (!ok) return;
+            await api(`/api/v1/forwards/${encodeURIComponent(fid)}`, 'DELETE');
+            showToast(`Deleted forward "${fname}"`, 'ok');
+            await refreshSnapshot();
+          }
+        } catch (err) {
+          showToast(err.message, 'err');
+        }
         return;
       }
 
@@ -1571,7 +2122,11 @@
           if (!ok) return;
           await api(`/api/v1/clients/${encodeURIComponent(id)}`, 'DELETE');
           showToast(`Deleted node "${name}"`, 'ok');
-          await refreshSnapshot();
+          if (clientDetailRoot) {
+            location.href = '/clients';
+          } else {
+            await refreshSnapshot();
+          }
         }
       } catch (err) {
         showToast(err.message, 'err');
@@ -1580,6 +2135,8 @@
 
     const clientSearch = document.getElementById('client-search');
     if (clientSearch) clientSearch.addEventListener('input', applyClientFilters);
+    const propSearch = document.getElementById('prop-search');
+    if (propSearch) propSearch.addEventListener('input', applyClientDetailPropFilter);
   }
 
   // --------------------------------------------------------------------------
@@ -1611,7 +2168,7 @@
     const proto = (document.getElementById('f-proto').value || 'tcp').toUpperCase();
     const sel = document.getElementById('f-client');
     const nodeLabel = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.split(' (')[0] : 'node';
-    const thost = (document.getElementById('f-thost').value || '127.0.0.1').trim();
+    const thost = (document.getElementById('f-thost').value || 'localhost').trim();
     const tport = (document.getElementById('f-tport').value || '????').trim();
     out.textContent = `${bind}:${pub} (${proto}) → ${nodeLabel} → ${thost}:${tport}`;
   }
@@ -1630,7 +2187,7 @@
     document.getElementById('f-proto').value = isEdit ? editData.proto : 'tcp';
     document.getElementById('f-bind').value = isEdit ? editData.bind : '0.0.0.0';
     document.getElementById('f-pub').value = isEdit ? editData.pub : '';
-    document.getElementById('f-thost').value = isEdit ? editData.thost : '127.0.0.1';
+    document.getElementById('f-thost').value = isEdit ? editData.thost : 'localhost';
     document.getElementById('f-tport').value = isEdit ? editData.tport : '';
     document.getElementById('f-allow-cidrs').value = isEdit ? editData.cidrs : '';
     document.getElementById('f-proxy').value = isEdit ? editData.proxy : 'off';
@@ -1759,7 +2316,7 @@
             proto: btn.getAttribute('data-proto') || 'tcp',
             bind: btn.getAttribute('data-bind') || '0.0.0.0',
             pub: btn.getAttribute('data-pub') || '',
-            thost: btn.getAttribute('data-thost') || '127.0.0.1',
+            thost: btn.getAttribute('data-thost') || 'localhost',
             tport: btn.getAttribute('data-tport') || '',
             proxy: btn.getAttribute('data-proxy') || 'off',
             cidrs: btn.getAttribute('data-cidrs') || '',
@@ -1816,7 +2373,7 @@
     const host = (document.getElementById('hr-hostname').value || 'app.example.com').trim();
     const sel = document.getElementById('hr-client');
     const nodeLabel = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.split(' (')[0] : 'node';
-    const thost = (document.getElementById('hr-thost').value || '127.0.0.1').trim();
+    const thost = (document.getElementById('hr-thost').value || 'localhost').trim();
     const tport = (document.getElementById('hr-tport').value || '3000').trim();
     out.textContent = `https://${host} → TLS 1.3 → ${nodeLabel} → http://${thost}:${tport}`;
   }
@@ -1833,7 +2390,7 @@
     document.getElementById('hr-name').value = isEdit ? editData.name : '';
     if (isEdit && editData.clientId) document.getElementById('hr-client').value = editData.clientId;
     document.getElementById('hr-hostname').value = isEdit ? editData.hostname : '';
-    document.getElementById('hr-thost').value = isEdit ? editData.thost : '127.0.0.1';
+    document.getElementById('hr-thost').value = isEdit ? editData.thost : 'localhost';
     document.getElementById('hr-tport').value = isEdit ? editData.tport : '';
     document.getElementById('hr-allow-cidrs').value = isEdit ? editData.cidrs : '';
     document.getElementById('hr-max-conns').value = isEdit ? editData.maxConns : '';
@@ -1928,7 +2485,7 @@
             name: btn.getAttribute('data-name') || '',
             clientId: btn.getAttribute('data-client-id') || '',
             hostname: btn.getAttribute('data-hostname') || '',
-            thost: btn.getAttribute('data-thost') || '127.0.0.1',
+            thost: btn.getAttribute('data-thost') || 'localhost',
             tport: btn.getAttribute('data-tport') || '',
             cidrs: btn.getAttribute('data-cidrs') || '',
             preserveHost: btn.getAttribute('data-preserve-host') === 'true',

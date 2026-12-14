@@ -9,6 +9,12 @@ worker_threads = 2
 dial_timeout_secs = 8
 exit_on_revoke = true
 log_format = "pretty"       # "pretty" or "json"
+# Automatically discover locally running listening services on this client
+# and send port-forwarding propositions to the server (local OS sockets only;
+# never scans other network devices).
+discovery_enabled = true
+discovery_interval_secs = 15
+discovery_include_udp = true
 
 [acl]
 # Default target ACL permits loopback and private LAN ranges while blocking
@@ -25,3 +31,4 @@ deny_targets = [
   "169.254.0.0/16",
   "fe80::/10",
 ]
+

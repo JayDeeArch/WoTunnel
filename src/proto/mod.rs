@@ -17,9 +17,12 @@ pub const HEARTBEAT_TIMEOUT_SECS: u64 = 45;
 pub const DATA_OPEN_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_UDP_IDLE_SECS: u32 = 60;
 
+pub const MAX_DISCOVERED_SERVICES: usize = 256;
+
 pub mod capabilities {
     pub const PROXY_PROTO: u32 = 1 << 0;
     pub const QUIC_DATAGRAMS: u32 = 1 << 1;
+    pub const LOCAL_DISCOVERY: u32 = 1 << 2;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,6 +120,28 @@ pub enum KickReason {
     ServerShutdown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DiscoveredService {
+    pub proto: Proto,
+    pub bind_addr: String,
+    pub target_host: String,
+    pub target_port: u16,
+    pub suggested_public_port: u16,
+    pub suggested_name: String,
+    pub process_name: Option<String>,
+    pub pid: Option<u32>,
+}
+
+impl DiscoveredService {
+    pub fn proposition_key(&self) -> String {
+        proposition_key(self.proto, &self.target_host, self.target_port)
+    }
+}
+
+pub fn proposition_key(proto: Proto, target_host: &str, target_port: u16) -> String {
+    format!("{}:{}:{}", proto.as_str(), target_host.trim(), target_port)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMsg {
     Hello {
@@ -169,6 +194,9 @@ pub enum ControlMsg {
     },
     Kick {
         reason: KickReason,
+    },
+    DiscoveredServices {
+        services: Vec<DiscoveredService>,
     },
 }
 

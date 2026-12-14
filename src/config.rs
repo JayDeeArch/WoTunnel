@@ -698,18 +698,29 @@ pub struct ClientCoreConfig {
     pub dial_timeout_secs: u64,
     pub exit_on_revoke: bool,
     pub log_format: LogFormat,
+    /// Automatically discover locally running listening services on this client
+    /// machine and send port-forwarding propositions to the server.
+    /// Strictly inspects local OS socket tables; never scans other network devices.
+    pub discovery_enabled: bool,
+    /// Interval in seconds between local service discovery checks.
+    pub discovery_interval_secs: u64,
+    /// Include locally listening UDP services in discovery propositions.
+    pub discovery_include_udp: bool,
 }
 
 impl Default for ClientCoreConfig {
     fn default() -> Self {
         Self {
-            server: "127.0.0.1:7000".into(),
+            server: SocketAddr::from((Ipv4Addr::LOCALHOST, 7000)).to_string(),
             token: SecretString::default(),
             server_fingerprint: None,
             worker_threads: 2,
             dial_timeout_secs: 8,
             exit_on_revoke: false,
             log_format: LogFormat::Pretty,
+            discovery_enabled: true,
+            discovery_interval_secs: 15,
+            discovery_include_udp: true,
         }
     }
 }
@@ -767,6 +778,20 @@ impl ClientConfig {
         if let Some(fmt) = parse_env_log_format("PORTLINK_LOG_FORMAT")? {
             self.client.log_format = fmt;
         }
+        if let Ok(v) = std::env::var("PORTLINK_DISCOVERY_ENABLED") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => self.client.discovery_enabled = true,
+                "false" | "0" | "no" | "off" => self.client.discovery_enabled = false,
+                _ => {
+                    return Err(ConfigError::Validation(format!(
+                        "PORTLINK_DISCOVERY_ENABLED must be a boolean, got '{v}'"
+                    )));
+                }
+            }
+        }
+        if let Some(secs) = parse_env_usize("PORTLINK_DISCOVERY_INTERVAL_SECS")? {
+            self.client.discovery_interval_secs = secs as u64;
+        }
         Ok(())
     }
 
@@ -784,6 +809,11 @@ impl ClientConfig {
         if self.client.dial_timeout_secs == 0 {
             return Err(ConfigError::Validation(
                 "client.dial_timeout_secs must be > 0".into(),
+            ));
+        }
+        if self.client.discovery_enabled && self.client.discovery_interval_secs == 0 {
+            return Err(ConfigError::Validation(
+                "client.discovery_interval_secs must be > 0 when discovery is enabled".into(),
             ));
         }
         Ok(())
@@ -897,9 +927,9 @@ mod tests {
             client_id: "home1".into(),
             name: "web".into(),
             proto: Proto::Both,
-            bind_addr: "0.0.0.0".parse().unwrap(),
+            bind_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             public_port: 8080,
-            target_host: "127.0.0.1".into(),
+            target_host: Ipv4Addr::LOCALHOST.to_string(),
             target_port: 80,
             proxy_protocol: ProxyProtocol::Off,
             allow_cidrs: vec![],
@@ -913,9 +943,9 @@ mod tests {
             client_id: "home1".into(),
             name: "tcp-dup".into(),
             proto: Proto::Tcp,
-            bind_addr: "127.0.0.1".parse().unwrap(),
+            bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             public_port: 8080,
-            target_host: "127.0.0.1".into(),
+            target_host: Ipv4Addr::LOCALHOST.to_string(),
             target_port: 81,
             proxy_protocol: ProxyProtocol::Off,
             allow_cidrs: vec![],

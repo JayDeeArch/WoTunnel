@@ -1,5 +1,5 @@
 use askama::Template;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use std::sync::Arc;
@@ -40,6 +40,17 @@ struct ClientsTemplate {
     shell: ShellContext,
     control_addr: String,
     clients: Vec<ClientView>,
+    propositions_total: usize,
+}
+
+#[derive(Template)]
+#[template(path = "client_detail.html")]
+struct ClientDetailTemplate {
+    shell: ShellContext,
+    control_addr: String,
+    client: ClientView,
+    forwards: Vec<ForwardView>,
+    https_routes: Vec<HttpsRouteView>,
 }
 
 #[derive(Template)]
@@ -155,6 +166,42 @@ pub async fn page_clients(
         shell,
         control_addr: snap.server.control_addr,
         clients: snap.clients,
+        propositions_total: snap.dashboard.propositions_total,
+    })
+}
+
+pub async fn page_client_detail(
+    State(st): State<Arc<AppState>>,
+    PageSession(session): PageSession,
+    Path(id): Path<String>,
+) -> Response {
+    let snap = compute_console_snapshot(&st).await;
+    let shell = build_shell_context(
+        &st,
+        "clients",
+        session.username,
+        session.csrf_token,
+        &snap.dashboard,
+    );
+    let Some(client) = snap.clients.into_iter().find(|c| c.id == id) else {
+        return render_html_with_status(StatusCode::NOT_FOUND, NotFoundTemplate { shell });
+    };
+    let forwards = snap
+        .forwards
+        .into_iter()
+        .filter(|f| f.client_id == client.id)
+        .collect();
+    let https_routes = snap
+        .https_routes
+        .into_iter()
+        .filter(|r| r.client_id == client.id)
+        .collect();
+    render_html(ClientDetailTemplate {
+        shell,
+        control_addr: snap.server.control_addr,
+        client,
+        forwards,
+        https_routes,
     })
 }
 
