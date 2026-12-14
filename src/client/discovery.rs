@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::client::acl::TargetAcl;

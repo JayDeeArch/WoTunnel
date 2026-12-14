@@ -710,7 +710,8 @@ fn hosts_match_local(a: &str, b: &str) -> bool {
     if na == nb {
         return true;
     }
-    let is_loop = |s: &str| s == "localhost" || s.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let is_loop =
+        |s: &str| s == "localhost" || s.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     is_loop(&na) && is_loop(&nb)
 }
 
