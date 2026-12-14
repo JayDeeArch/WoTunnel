@@ -38,7 +38,8 @@ fn render_unit(exe: &Path, mode: ServiceMode, config: &Path, name: &str) -> Stri
         .rsplit_once('/')
         .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
         .unwrap_or("/");
-    let workdir = systemd_quote(workdir);
+    // WorkingDirectory= does not accept quotes; escape only specifier expansion.
+    let workdir = workdir.replace('%', "%%");
     let cmd = format!(
         "{} service run --mode {} --config {} --name {}",
         systemd_quote(&exe),
@@ -206,7 +207,8 @@ mod tests {
         assert!(unit.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE"));
         assert!(unit.contains("Restart=always"));
         assert!(unit.contains("WantedBy=multi-user.target"));
-        assert!(unit.contains("WorkingDirectory=\"/etc/portlink\""));
+        assert!(unit.contains("WorkingDirectory=/etc/portlink"));
+        assert!(!unit.contains("WorkingDirectory=\""));
     }
 
     #[test]
