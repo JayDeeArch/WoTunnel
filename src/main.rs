@@ -54,6 +54,15 @@ enum Command {
         #[command(subcommand)]
         sub: ServiceSubcommand,
     },
+    /// Validate a server or client TOML file without starting PortLink
+    ConfigCheck {
+        /// Component whose configuration is being checked
+        #[arg(long, value_enum)]
+        mode: ModeArg,
+        /// Path to server.toml or client.toml
+        #[arg(short, long)]
+        config: PathBuf,
+    },
     /// Print build version, protocol version, and enabled features
     Version,
 }
@@ -179,6 +188,13 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Service { sub } => handle_service(sub),
+        Command::ConfigCheck { mode, config } => {
+            let mode = mode.into();
+            let config = portlink::service::resolve_config_path(&config)?;
+            portlink::service::validate_config(mode, &config)?;
+            println!("Valid {mode} configuration: {}", config.display());
+            Ok(())
+        }
         #[cfg(feature = "server")]
         Command::Server {
             sub,

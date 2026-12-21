@@ -109,6 +109,20 @@ The client initiates the connection to the server, so it does not need an inboun
 
 Once the client appears online, open **Forwards** in the web UI to add, edit, filter, toggle, or delete rules live. Choose TCP, UDP, or both; a public bind address and port on the server; optional source CIDR restrictions; PROXY protocol (v1/v2); and the target host and port reachable from the client. The server binds the public listener and pushes the rule to the client without a restart. Confirm the selected public port is permitted by the server port policy (editable under **Settings**) and is reachable through your firewall.
 
+## Check configuration before startup
+
+Validate a TOML file and the current shell's environment overrides without
+opening ports, connecting to a server, or installing a service:
+
+```sh
+portlink config-check --mode server --config server.toml
+portlink config-check --mode client --config client.toml
+```
+
+A missing or invalid config exits nonzero. This checks configuration, not
+whether runtime resources are available (for example, TLS files or bind ports).
+Use `portlink client check` separately to test connectivity and authentication.
+
 ## Run as a service (auto-start at boot)
 
 PortLink can install itself with the operating system service manager so it starts automatically at boot and restarts if it exits. The service name defaults to `portlink`; pass `--name` to run additional instances (for example `--name portlink-client`). Available controls are `install`, `uninstall`, `start`, `stop`, `restart`, and `status`.
