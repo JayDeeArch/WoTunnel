@@ -1,11 +1,11 @@
 [package]
 name = "portlink"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.89"
 description = "Lightweight, multithreaded reverse TCP/UDP port forwarder"
 readme = "README.md"
-repository = "https://github.com/JayDeeArch/WoTunnel"
+repository = "https://github.com/JayDeeArch/portlink"
 license = "MIT OR Apache-2.0"
 keywords = ["port-forward", "reverse-proxy", "tunnel", "tcp", "udp"]
 categories = ["command-line-utilities", "network-programming"]
