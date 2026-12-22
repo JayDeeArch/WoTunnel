@@ -32,7 +32,9 @@ fn systemd_quote(arg: &str) -> String {
 }
 
 fn unit_path_text(path: &Path) -> Result<&str> {
-    let path = path.to_str().context("systemd service paths must be UTF-8")?;
+    let path = path
+        .to_str()
+        .context("systemd service paths must be UTF-8")?;
     if path.chars().any(char::is_control) {
         bail!("systemd service paths must not contain control characters");
     }
