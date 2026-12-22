@@ -31,9 +31,17 @@ fn systemd_quote(arg: &str) -> String {
     out
 }
 
-fn render_unit(exe: &Path, mode: ServiceMode, config: &Path, name: &str) -> String {
-    let exe = exe.to_string_lossy();
-    let config = config.to_string_lossy();
+fn unit_path_text(path: &Path) -> Result<&str> {
+    let path = path.to_str().context("systemd service paths must be UTF-8")?;
+    if path.chars().any(char::is_control) {
+        bail!("systemd service paths must not contain control characters");
+    }
+    Ok(path)
+}
+
+fn render_unit(exe: &Path, mode: ServiceMode, config: &Path, name: &str) -> Result<String> {
+    let exe = unit_path_text(exe)?;
+    let config = unit_path_text(config)?;
     let workdir = config
         .rsplit_once('/')
         .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
@@ -42,9 +50,9 @@ fn render_unit(exe: &Path, mode: ServiceMode, config: &Path, name: &str) -> Stri
     let workdir = workdir.replace('%', "%%");
     let cmd = format!(
         "{} service run --mode {} --config {} --name {}",
-        systemd_quote(&exe),
+        systemd_quote(exe),
         mode.as_str(),
-        systemd_quote(&config),
+        systemd_quote(config),
         systemd_quote(name),
     );
     let capabilities = if mode == ServiceMode::Server {
@@ -53,10 +61,10 @@ fn render_unit(exe: &Path, mode: ServiceMode, config: &Path, name: &str) -> Stri
         ""
     };
 
-    format!(
+    Ok(format!(
         "[Unit]\n\
          Description=PortLink reverse TCP/UDP forwarder ({mode})\n\
-         Documentation=https://github.com/JayDeeArch/WoTunnel\n\
+         Documentation=https://github.com/JayDeeArch/portlink\n\
          Wants=network-online.target\n\
          After=network-online.target\n\
          \n\
@@ -71,7 +79,7 @@ fn render_unit(exe: &Path, mode: ServiceMode, config: &Path, name: &str) -> Stri
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n"
-    )
+    ))
 }
 
 fn run_systemctl(args: &[&str]) -> Result<Output> {
@@ -103,7 +111,7 @@ pub fn install(mode: ServiceMode, config: &Path, name: &str) -> Result<()> {
 
     let exe = std::env::current_exe().context("failed to locate the portlink executable")?;
     let unit_path = unit_file(name);
-    let contents = render_unit(&exe, mode, config, name);
+    let contents = render_unit(&exe, mode, config, name)?;
 
     std::fs::write(&unit_path, contents).with_context(|| {
         format!(
@@ -111,7 +119,8 @@ pub fn install(mode: ServiceMode, config: &Path, name: &str) -> Result<()> {
             unit_path.display()
         )
     })?;
-    let _ = std::fs::set_permissions(&unit_path, std::fs::Permissions::from_mode(0o644));
+    std::fs::set_permissions(&unit_path, std::fs::Permissions::from_mode(0o644))
+        .with_context(|| format!("failed to set permissions on {}", unit_path.display()))?;
 
     run_systemctl(&["daemon-reload"])
         .and_then(|o| ensure_success(o, "daemon-reload"))
@@ -202,13 +211,27 @@ mod tests {
             ServiceMode::Server,
             Path::new("/etc/portlink/server.toml"),
             "portlink",
-        );
+        )
+        .unwrap();
         assert!(unit.contains("ExecStart=\"/usr/local/bin/portlink\" service run --mode server"));
         assert!(unit.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE"));
         assert!(unit.contains("Restart=always"));
         assert!(unit.contains("WantedBy=multi-user.target"));
         assert!(unit.contains("WorkingDirectory=/etc/portlink"));
         assert!(!unit.contains("WorkingDirectory=\""));
+    }
+
+    #[test]
+    fn unit_rejects_control_characters_in_paths() {
+        assert!(
+            render_unit(
+                Path::new("/usr/local/bin/portlink"),
+                ServiceMode::Client,
+                Path::new("/etc/portlink\nclient.toml"),
+                "portlink",
+            )
+            .is_err()
+        );
     }
 
     #[test]
