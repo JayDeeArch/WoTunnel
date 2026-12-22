@@ -539,6 +539,29 @@ impl ServerConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut listeners = vec![
+            ("server.control_bind", self.server.control_bind),
+            ("web.bind", self.web.bind),
+        ];
+        if self.https_proxy.enabled {
+            listeners.push(("https_proxy.https_bind", self.https_proxy.https_bind));
+            if let Some(bind) = self.https_proxy.http_bind {
+                listeners.push(("https_proxy.http_bind", bind));
+            }
+        }
+        for (index, (name, bind)) in listeners.iter().enumerate() {
+            for (other_name, other_bind) in &listeners[..index] {
+                // Port zero requests separate ephemeral ports from the OS.
+                if bind.port() != 0
+                    && bind.port() == other_bind.port()
+                    && ips_conflict(bind.ip(), other_bind.ip())
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "{name} ({bind}) conflicts with {other_name} ({other_bind})"
+                    )));
+                }
+            }
+        }
         if self.tls.mode == TlsMode::Files
             && (self.tls.cert_path.is_none() || self.tls.key_path.is_none())
         {
@@ -972,6 +995,37 @@ mod tests {
         assert!(normalize_and_validate_hostname("-bad.example.com").is_err());
         assert!(normalize_and_validate_hostname("bad:443").is_err());
         assert!(normalize_and_validate_hostname("bad/path").is_err());
+    }
+
+    #[test]
+    fn server_validation_detects_conflicting_listeners() {
+        let mut cfg = ServerConfig::default();
+        cfg.web.bind = "127.0.0.1:7000".parse().unwrap();
+        assert!(cfg.validate().is_err());
+
+        cfg.web.bind = "127.0.0.1:7001".parse().unwrap();
+        cfg.https_proxy.enabled = true;
+        cfg.https_proxy.https_bind = "127.0.0.1:7001".parse().unwrap();
+        assert!(cfg.validate().is_err());
+
+        cfg.https_proxy.https_bind = "0.0.0.0:443".parse().unwrap();
+        cfg.https_proxy.http_bind = Some("127.0.0.1:443".parse().unwrap());
+        assert!(cfg.validate().is_err());
+
+        cfg.https_proxy.http_bind = None;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn distinct_interfaces_and_ephemeral_ports_are_not_conflicts() {
+        let mut cfg = ServerConfig::default();
+        cfg.server.control_bind = "127.0.0.1:7000".parse().unwrap();
+        cfg.web.bind = "127.0.0.2:7000".parse().unwrap();
+        assert!(cfg.validate().is_ok());
+
+        cfg.server.control_bind = "127.0.0.1:0".parse().unwrap();
+        cfg.web.bind = "127.0.0.1:0".parse().unwrap();
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
