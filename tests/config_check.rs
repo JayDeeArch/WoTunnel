@@ -83,3 +83,24 @@ fn missing_config_reports_the_path_and_exits_nonzero() {
     assert!(stderr.contains("config file not found"));
     assert!(stderr.contains("missing.toml"));
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn server_check_rejects_conflicting_listeners_without_creating_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("server.toml");
+    std::fs::write(
+        &config,
+        "[server]\ncontrol_bind = '0.0.0.0:7000'\ndata_dir = 'state'\n[web]\nbind = '127.0.0.1:7000'\n",
+    )
+    .unwrap();
+    let output = config_check()
+        .args(["--mode", "server", "--config"])
+        .arg(&config)
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conflicts with"));
+    assert!(!temp.path().join("state").exists());
+}
