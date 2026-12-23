@@ -1,10 +1,12 @@
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use std::sync::Arc;
 
+use crate::server::store::AuditQuery;
 use crate::server::web::AppState;
+use crate::server::web::error::WebError;
 use crate::server::web::auth::{PageSession, authenticate_page};
 use crate::server::web::views::{
     AuditView, ClientView, ForwardView, HttpsRouteView, ShellContext, build_shell_context,
@@ -77,6 +79,9 @@ struct HttpsTemplate {
 struct AuditTemplate {
     shell: ShellContext,
     entries: Vec<AuditView>,
+    search: String,
+    before: String,
+    next_before: String,
 }
 
 #[derive(Template)]
@@ -253,11 +258,19 @@ pub async fn page_https(
 pub async fn page_audit(
     State(st): State<Arc<AppState>>,
     PageSession(session): PageSession,
+    Query(mut query): Query<AuditQuery>,
 ) -> Response {
     let dash = compute_dashboard_snapshot(&st).await;
     let shell = build_shell_context(&st, "audit", session.username, session.csrf_token, &dash);
-    let rows = st.store.list_audit(200).await.unwrap_or_default();
-    let entries = rows
+    query.limit = Some(100);
+    let search = query.search.clone().unwrap_or_default();
+    let before = query.before.map(|id| id.to_string()).unwrap_or_default();
+    let page = match st.store.audit_page(query).await {
+        Ok(page) => page,
+        Err(err) => return WebError::from(err).into_response(),
+    };
+    let next_before = page.next_before.map(|id| id.to_string()).unwrap_or_default();
+    let entries = page.entries
         .into_iter()
         .map(|r| AuditView {
             ts: r.ts,
@@ -269,7 +282,13 @@ pub async fn page_audit(
             detail_json: r.detail_json,
         })
         .collect();
-    render_html(AuditTemplate { shell, entries })
+    render_html(AuditTemplate {
+        shell,
+        entries,
+        search,
+        before,
+        next_before,
+    })
 }
 
 pub async fn page_settings(
