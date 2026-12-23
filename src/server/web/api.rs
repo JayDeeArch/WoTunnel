@@ -1,8 +1,8 @@
-use axum::{Extension, Json};
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
