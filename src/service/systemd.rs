@@ -111,9 +111,21 @@ fn ensure_success(output: Output, action: &str) -> Result<()> {
 type Manager<'a> = dyn FnMut(&[&str]) -> Result<String> + 'a;
 
 fn manager_command(args: &[&str]) -> Result<String> {
-    let output = run_systemctl(args)?;
+    parse_manager_output(args, run_systemctl(args)?)
+}
+
+fn parse_manager_output(args: &[&str], output: Output) -> Result<String> {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    ensure_success(output, &args.join(" "))?;
+    // Some systemd releases return a nonzero status for a missing unit,
+    // even though they provide its properties. Never mistake a bus error
+    // or an arbitrary failed command for a missing unit.
+    let absent = args.first() == Some(&"show")
+        && matches!(output.status.code(), Some(1 | 4))
+        && stdout.lines().any(|line| line == "LoadState=not-found")
+        && stdout.lines().any(|line| line == "ActiveState=inactive");
+    if !absent {
+        ensure_success(output, &args.join(" "))?;
+    }
     Ok(stdout)
 }
 
@@ -138,10 +150,17 @@ fn get_state(manager: &mut Manager<'_>, unit: &str) -> Result<UnitState> {
             .find_map(|(key, value)| (key == name).then_some(value.to_owned()))
             .with_context(|| format!("systemctl show did not report {name} for {unit}"))
     };
+    let load = property("LoadState")?;
+    let active = property("ActiveState")?;
+    let enabled = match property("UnitFileState") {
+        Ok(value) => value,
+        Err(_) if load == "not-found" && active == "inactive" => String::new(),
+        Err(error) => return Err(error),
+    };
     Ok(UnitState {
-        load: property("LoadState")?,
-        active: property("ActiveState")?,
-        enabled: property("UnitFileState")?,
+        load,
+        active,
+        enabled,
     })
 }
 
@@ -165,13 +184,18 @@ fn backup_unit(path: &Path) -> Result<Option<UnitBackup>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+        }
     };
     if !metadata.file_type().is_file() {
-        bail!("refusing to replace non-regular unit file {}", path.display());
+        bail!(
+            "refusing to replace non-regular unit file {}",
+            path.display()
+        );
     }
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("failed to back up {}", path.display()))?;
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to back up {}", path.display()))?;
     // Refuse to overwrite a service that is not managed by PortLink.
     if !String::from_utf8_lossy(&bytes).contains("Description=PortLink reverse TCP/UDP forwarder") {
         bail!("{} is not a PortLink service unit", path.display());
@@ -219,17 +243,12 @@ fn restore_unit(path: &Path, backup: Option<&UnitBackup>) -> Result<()> {
     }
 }
 
-fn install_with(
-    manager: &mut Manager<'_>,
-    path: &Path,
-    contents: &str,
-    name: &str,
-) -> Result<()> {
+fn install_with(manager: &mut Manager<'_>, path: &Path, contents: &str, name: &str) -> Result<()> {
     let unit = unit_arg(name);
     let backup = backup_unit(path)?;
     let before = get_state(manager, &unit)?;
 
-    if backup.is_none() && before.load != "not-found" {
+    if backup.is_none() && (before.load != "not-found" || before.active != "inactive") {
         bail!("{unit} already exists outside the PortLink unit directory");
     }
     if backup.is_some()
@@ -285,7 +304,10 @@ fn install_with(
         if errors.is_empty() {
             return Err(error).context("service setup failed; previous configuration restored");
         }
-        bail!("service setup failed: {error:#}; rollback incomplete: {}", errors.join("; "));
+        bail!(
+            "service setup failed: {error:#}; rollback incomplete: {}",
+            errors.join("; ")
+        );
     }
     Ok(())
 }
@@ -301,8 +323,7 @@ fn uninstall_with(manager: &mut Manager<'_>, path: &Path, name: &str) -> Result<
     // Check state again after disable, before deleting the unit.
     check_stopped(manager, &unit)?;
 
-    std::fs::remove_file(path)
-        .with_context(|| format!("failed to remove {}", path.display()))?;
+    std::fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
     if let Err(error) = manager(&["daemon-reload"]) {
         restore_unit(path, Some(&backup)).with_context(|| {
             format!("failed to reload systemd ({error:#}) and restore the unit")
@@ -412,6 +433,25 @@ mod tests {
     }
 
     #[test]
+    fn missing_unit_exit_is_distinguished_from_manager_failure() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let output = |code, stdout: &str| Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        };
+        let absent = "LoadState=not-found\nActiveState=inactive\n";
+        for code in [1, 4] {
+            let response = parse_manager_output(&["show"], output(code, absent)).unwrap();
+            let state = get_state(&mut |_| Ok(response.clone()), "portlink.service").unwrap();
+            assert_eq!(state.load, "not-found");
+        }
+        assert!(parse_manager_output(&["show"], output(1, "Failed to connect to bus")).is_err());
+        assert!(parse_manager_output(&["stop"], output(4, absent)).is_err());
+    }
+
+    #[test]
     fn install_failure_restores_running_unit() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("portlink.service");
@@ -422,7 +462,11 @@ mod tests {
         let mut manager = |args: &[&str]| -> Result<String> {
             actions.push(args[0].to_owned());
             match args[0] {
-                "show" => Ok(state("loaded", if stopped { "inactive" } else { "active" }, "enabled")),
+                "show" => Ok(state(
+                    "loaded",
+                    if stopped { "inactive" } else { "active" },
+                    "enabled",
+                )),
                 "stop" => {
                     stopped = true;
                     Ok(String::new())
@@ -442,7 +486,17 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), OLD_UNIT);
         assert_eq!(
             actions,
-            ["show", "daemon-reload", "enable", "restart", "stop", "show", "daemon-reload", "enable", "restart"]
+            [
+                "show",
+                "daemon-reload",
+                "enable",
+                "restart",
+                "stop",
+                "show",
+                "daemon-reload",
+                "enable",
+                "restart",
+            ]
         );
     }
 
