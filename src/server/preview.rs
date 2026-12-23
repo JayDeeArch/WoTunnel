@@ -68,7 +68,12 @@ pub fn preview(cfg: &ServerConfig) -> Result<Vec<PreviewItem>> {
             difference!(fields, "name", row.name, desired.name);
             difference!(fields, "enabled", row.enabled, desired.enabled);
             // Hashes are compared but neither hash nor token is returned.
-            difference!(fields, "token", row.token_hash, hash_token(desired.token.expose()));
+            difference!(
+                fields,
+                "token",
+                row.token_hash,
+                hash_token(desired.token.expose())
+            );
             if fields.is_empty() {
                 "unchanged"
             } else {
@@ -88,20 +93,32 @@ pub fn preview(cfg: &ServerConfig) -> Result<Vec<PreviewItem>> {
     for desired in &cfg.forwards {
         let mut fields = Vec::new();
         let disposition = if let Some(row) = forwards.iter().find(|row| row.id == desired.id) {
-            difference!(fields, "name", row.name, default_name(&desired.name, &desired.id));
+            difference!(
+                fields,
+                "name",
+                row.name,
+                default_name(&desired.name, &desired.id)
+            );
             difference!(fields, "client_id", row.client_id, desired.client_id);
             difference!(fields, "proto", row.proto, desired.proto);
             difference!(fields, "bind_addr", row.bind_addr, desired.bind_addr);
             difference!(fields, "public_port", row.public_port, desired.public_port);
             difference!(fields, "target_host", row.target_host, desired.target_host);
             difference!(fields, "target_port", row.target_port, desired.target_port);
-            difference!(fields, "proxy_protocol", row.proxy_protocol, desired.proxy_protocol);
+            difference!(
+                fields,
+                "proxy_protocol",
+                row.proxy_protocol,
+                desired.proxy_protocol
+            );
             difference!(fields, "allow_cidrs", row.allow_cidrs, desired.allow_cidrs);
             difference!(
                 fields,
                 "max_conns",
                 row.max_conns,
-                desired.max_conns.unwrap_or(cfg.limits.max_conns_per_rule_default)
+                desired
+                    .max_conns
+                    .unwrap_or(cfg.limits.max_conns_per_rule_default)
             );
             difference!(
                 fields,
@@ -109,7 +126,12 @@ pub fn preview(cfg: &ServerConfig) -> Result<Vec<PreviewItem>> {
                 row.udp_idle_secs,
                 desired.udp_idle_secs.unwrap_or(DEFAULT_UDP_IDLE_SECS)
             );
-            difference!(fields, "unbind_when_offline", row.unbind_when_offline, desired.unbind_when_offline);
+            difference!(
+                fields,
+                "unbind_when_offline",
+                row.unbind_when_offline,
+                desired.unbind_when_offline
+            );
             difference!(fields, "enabled", row.enabled, desired.enabled);
             if fields.is_empty() {
                 "unchanged"
@@ -143,18 +165,31 @@ pub fn preview(cfg: &ServerConfig) -> Result<Vec<PreviewItem>> {
         let hostname = normalize_and_validate_hostname(&desired.hostname)
             .map_err(|_| anyhow::anyhow!("invalid HTTPS hostname"))?;
         let disposition = if let Some(row) = routes.iter().find(|row| row.id == desired.id) {
-            difference!(fields, "name", row.name, default_name(&desired.name, &desired.id));
+            difference!(
+                fields,
+                "name",
+                row.name,
+                default_name(&desired.name, &desired.id)
+            );
             difference!(fields, "client_id", row.client_id, desired.client_id);
             difference!(fields, "hostname", row.hostname, hostname);
             difference!(fields, "target_host", row.target_host, desired.target_host);
             difference!(fields, "target_port", row.target_port, desired.target_port);
             difference!(fields, "allow_cidrs", row.allow_cidrs, desired.allow_cidrs);
-            difference!(fields, "preserve_host", row.preserve_host, desired.preserve_host);
+            difference!(
+                fields,
+                "preserve_host",
+                row.preserve_host,
+                desired.preserve_host
+            );
             difference!(
                 fields,
                 "max_conns",
                 row.max_conns,
-                desired.max_conns.unwrap_or(cfg.https_proxy.max_conns_per_route_default).max(1)
+                desired
+                    .max_conns
+                    .unwrap_or(cfg.https_proxy.max_conns_per_route_default)
+                    .max(1)
             );
             difference!(fields, "enabled", row.enabled, desired.enabled);
             if fields.is_empty() {
@@ -173,7 +208,12 @@ pub fn preview(cfg: &ServerConfig) -> Result<Vec<PreviewItem>> {
     }
     for row in &routes {
         if !cfg.https_routes.iter().any(|desired| desired.id == row.id) {
-            result.push(item("https_route", &row.id, "database_only_preserved", vec![]));
+            result.push(item(
+                "https_route",
+                &row.id,
+                "database_only_preserved",
+                vec![],
+            ));
         }
     }
     Ok(result)
