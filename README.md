@@ -118,9 +118,11 @@ The backup includes a consistent SQLite snapshot (including committed WAL
 data) and any managed control and HTTPS certificate/key pairs. Both commands
 check SQLite integrity, foreign keys, schema version and matching TLS
 keys/certificates. They create the new directory and files with restrictive
-permissions on Linux and never overwrite an existing destination. An
-interrupted command may leave an incomplete directory: discard such a
-destination and rerun into a new one instead of using it.
+permissions on Linux and never overwrite an existing destination. A
+failed or interrupted command leaves a private directory marked
+`.portlink-incomplete`. Startup and subsequent snapshots reject this
+marker. Discard such a destination manually and rerun into a new one
+instead of using it.
 
 Backups contain private keys, password hashes, token hashes and other
 sensitive data. They are **not encrypted**; store them securely. The backup
