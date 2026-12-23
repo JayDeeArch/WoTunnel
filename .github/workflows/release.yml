@@ -12,13 +12,47 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+# Serialize release attempts for the same tag; never cancel a publish in flight.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    name: Validate release tag and pin source
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          path: source
+          persist-credentials: false
+      - name: Validate package version
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(python3 workflow-source/.github/scripts/release.py validate-tag source/Cargo.toml "$RELEASE_TAG")
+          commit=$(git -C source rev-parse HEAD)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: validate
     name: Build (${{ matrix.artifact }})
     strategy:
       fail-fast: false
@@ -50,7 +84,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -87,39 +122,37 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/*
           if-no-files-found: error
+          overwrite: true
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [validate, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
       - name: Download all release archives
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
-        working-directory: dist
-        run: sha256sum * > SHA256SUMS.txt
-
-      - name: Create or update GitHub Release
+      - name: Publish only missing, consistent release assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/* --clobber
-          else
-            gh release create "$RELEASE_TAG" dist/* \
-              --title "PortLink $RELEASE_TAG" \
-              --generate-notes
-          fi
+          python3 workflow-source/.github/scripts/release.py publish-release "$GH_REPO" "$RELEASE_TAG" dist
 
   publish-crate:
     name: Publish crates.io package
-    needs: build
+    needs: [validate, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -127,10 +160,17 @@ jobs:
     env:
       CRATES_IO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.validate.outputs.commit }}
+          path: source
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -138,16 +178,14 @@ jobs:
       - name: Check whether this version is already published
         id: check
         shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "portlink") | .version')
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          if curl -fsS -A "portlink-release-workflow" \
-            "https://crates.io/api/v1/crates/portlink/$version" >/dev/null 2>&1; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-            echo "portlink $version is already published on crates.io; skipping."
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          published=$(python3 workflow-source/.github/scripts/release.py check-crate "$VERSION")
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+          if [ "$published" = true ]; then
+            echo "portlink $VERSION is already published on crates.io; skipping."
           fi
 
       - name: Authenticate with crates.io (trusted publishing)
@@ -159,4 +197,5 @@ jobs:
         if: steps.check.outputs.published == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ env.CRATES_IO_TOKEN != '' && env.CRATES_IO_TOKEN || steps.crates-auth.outputs.token }}
+        working-directory: source
         run: cargo publish --locked
