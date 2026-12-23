@@ -109,6 +109,7 @@ pub async fn sync_all_client_rules(registry: &SessionRegistry, store: &Store) {
 
 impl RunningServer {
     pub async fn start(cfg: ServerConfig, shutdown: CancellationToken) -> anyhow::Result<Self> {
+        backup::ensure_complete(&cfg.server.data_dir)?;
         let tls_mat = load_or_generate_server_tls(&cfg.tls, &cfg.server.data_dir)?;
         let db_path = cfg.server.data_dir.join("portlink.db");
         let store = Store::open(&db_path)?;
