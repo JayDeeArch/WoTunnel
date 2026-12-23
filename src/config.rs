@@ -480,8 +480,12 @@ pub fn normalize_and_validate_hostname(raw: &str) -> Result<String, String> {
 
 impl ServerConfig {
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        Self::load_with_strict(path, false)
+    }
+
+    pub fn load_with_strict(path: Option<&Path>, strict: bool) -> Result<Self, ConfigError> {
         let mut cfg = match path {
-            Some(p) => load_toml_file(p)?,
+            Some(p) => load_toml_file(p, strict)?,
             None => Self::default(),
         };
         cfg.apply_env()?;
@@ -776,8 +780,12 @@ impl Default for AclConfig {
 
 impl ClientConfig {
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        Self::load_with_strict(path, false)
+    }
+
+    pub fn load_with_strict(path: Option<&Path>, strict: bool) -> Result<Self, ConfigError> {
         let mut cfg = match path {
-            Some(p) => load_toml_file(p)?,
+            Some(p) => load_toml_file(p, strict)?,
             None => Self::default(),
         };
         cfg.apply_env()?;
@@ -843,15 +851,71 @@ impl ClientConfig {
     }
 }
 
-fn load_toml_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ConfigError> {
+fn load_toml_file<T: serde::de::DeserializeOwned + Serialize>(
+    path: &Path,
+    strict: bool,
+) -> Result<T, ConfigError> {
     let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
         path: path.to_path_buf(),
         source,
     })?;
-    toml::from_str(&raw).map_err(|source| ConfigError::ParseToml {
+    let parse_error = |source| ConfigError::ParseToml {
         path: path.to_path_buf(),
         source: Box::new(source),
-    })
+    };
+    let config: T = toml::from_str(&raw).map_err(parse_error)?;
+    let raw: toml::Value = toml::from_str(&raw).map_err(parse_error)?;
+    // Both config types serialize every supported TOML field (including
+    // populated optional fields). Comparing the parsed input with that
+    // representation avoids maintaining a second field-name schema.
+    let known = toml::Value::try_from(&config)
+        .map_err(|_| ConfigError::Validation("could not inspect configuration keys".into()))?;
+    let mut unknown = Vec::new();
+    collect_unknown_keys(&raw, &known, "", &mut unknown);
+    if !unknown.is_empty() {
+        let message = format!(
+            "unknown TOML keys in {}: {}",
+            path.display(),
+            unknown.join(", ")
+        );
+        if strict {
+            return Err(ConfigError::Validation(message));
+        }
+        // Configs are loaded before tracing is initialized; never log values.
+        eprintln!("warning: {message}");
+    }
+    Ok(config)
+}
+
+fn collect_unknown_keys(
+    raw: &toml::Value,
+    known: &toml::Value,
+    prefix: &str,
+    unknown: &mut Vec<String>,
+) {
+    match (raw, known) {
+        (toml::Value::Table(raw), toml::Value::Table(known)) => {
+            for (key, value) in raw {
+                // Debug quoting also escapes control characters in unknown names.
+                let key_path = if prefix.is_empty() {
+                    format!("{key:?}")
+                } else {
+                    format!("{prefix}.{key:?}")
+                };
+                if let Some(known_value) = known.get(key) {
+                    collect_unknown_keys(value, known_value, &key_path, unknown);
+                } else {
+                    unknown.push(key_path);
+                }
+            }
+        }
+        (toml::Value::Array(raw), toml::Value::Array(known)) => {
+            for (index, (value, known_value)) in raw.iter().zip(known).enumerate() {
+                collect_unknown_keys(value, known_value, &format!("{prefix}[{index}]"), unknown);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn parse_env_usize(name: &str) -> Result<Option<usize>, ConfigError> {

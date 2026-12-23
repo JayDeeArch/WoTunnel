@@ -148,6 +148,10 @@ portlink config-check --mode server --config server.toml
 portlink config-check --mode client --config client.toml
 ```
 
+Unknown TOML keys (including nested fields and individual array entries) warn on
+stderr and are otherwise ignored for compatibility. To make typos fail validation,
+add `--strict` to either `config-check` command. Neither mode prints unknown values.
+
 A missing or invalid config exits nonzero. This checks configuration, not
 whether runtime resources are available (for example, TLS files or bind ports).
 Use `portlink client check` separately to test connectivity and authentication.
