@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use crate::server::store::AuditQuery;
 use crate::server::web::AppState;
-use crate::server::web::error::WebError;
 use crate::server::web::auth::{PageSession, authenticate_page};
+use crate::server::web::error::WebError;
 use crate::server::web::views::{
     AuditView, ClientView, ForwardView, HttpsRouteView, ShellContext, build_shell_context,
     classify_audit_action, compute_console_snapshot, compute_dashboard_snapshot,
@@ -269,8 +269,12 @@ pub async fn page_audit(
         Ok(page) => page,
         Err(err) => return WebError::from(err).into_response(),
     };
-    let next_before = page.next_before.map(|id| id.to_string()).unwrap_or_default();
-    let entries = page.entries
+    let next_before = page
+        .next_before
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let entries = page
+        .entries
         .into_iter()
         .map(|r| AuditView {
             ts: r.ts,
