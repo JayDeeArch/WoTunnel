@@ -4,6 +4,10 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tracing::error;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 use crate::server::forward::RuleRuntimeState;
 use crate::server::web::AppState;
@@ -13,7 +17,27 @@ pub async fn healthz() -> impl IntoResponse {
 }
 
 pub async fn readyz(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    if st.ready.load(Ordering::Relaxed) && st.store.admin_exists().await.is_ok() {
+    let healthy = || {
+        st.ready.load(Ordering::Acquire)
+            && !st.shutdown.is_cancelled()
+            && st.forward_manager.listeners_healthy()
+    };
+    let admin_exists = if healthy() {
+        match tokio::time::timeout(PROBE_TIMEOUT, st.store.admin_exists()).await {
+            Ok(Ok(exists)) => exists,
+            Ok(Err(err)) => {
+                error!(%err, "readiness database probe failed");
+                false
+            }
+            Err(_) => {
+                error!("readiness database probe timed out");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if admin_exists && healthy() {
         (
             StatusCode::OK,
             Json(serde_json::json!({ "status": "ready" })),
@@ -30,8 +54,27 @@ pub async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     use std::fmt::Write;
     let mut out = String::with_capacity(2048);
 
-    let clients = st.store.list_clients().await.unwrap_or_default();
-    let forwards = st.store.list_forwards().await.unwrap_or_default();
+    // A failed scrape must never masquerade as an empty database or reset
+    // counters. Collect all required rows first, with one bounded wait.
+    let rows = tokio::time::timeout(PROBE_TIMEOUT, async {
+        Ok::<_, crate::server::store::StoreError>((
+            st.store.list_clients().await?,
+            st.store.list_forwards().await?,
+            st.store.list_https_routes().await?,
+        ))
+    })
+    .await;
+    let (clients, forwards, https_routes) = match rows {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(err)) => {
+            error!(%err, "metrics database query failed");
+            return (StatusCode::SERVICE_UNAVAILABLE, "metrics unavailable\n").into_response();
+        }
+        Err(_) => {
+            error!("metrics database query timed out");
+            return (StatusCode::SERVICE_UNAVAILABLE, "metrics unavailable\n").into_response();
+        }
+    };
 
     let _ = writeln!(out, "# TYPE portlink_client_online gauge");
     let _ = writeln!(out, "# TYPE portlink_client_rtt_seconds gauge");
@@ -144,7 +187,6 @@ pub async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
         );
     }
 
-    let https_routes = st.store.list_https_routes().await.unwrap_or_default();
     if !https_routes.is_empty() {
         let _ = writeln!(out, "# TYPE portlink_https_route_active_connections gauge");
         let _ = writeln!(out, "# TYPE portlink_https_route_connections_total counter");
@@ -190,10 +232,12 @@ pub async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     }
 
     (
+        StatusCode::OK,
         [(
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         )],
         out,
     )
+        .into_response()
 }
