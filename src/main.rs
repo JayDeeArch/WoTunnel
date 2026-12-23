@@ -99,6 +99,12 @@ enum Command {
 #[cfg(feature = "server")]
 #[derive(Debug, Subcommand)]
 enum ServerSubcommand {
+    /// Preview static config reconciliation without changing SQLite or starting listeners
+    PreviewConfig {
+        /// Path to server.toml
+        #[arg(short, long, env = "PORTLINK_SERVER_CONFIG")]
+        config: PathBuf,
+    },
     /// Reset an admin user's password in SQLite
     ResetPassword {
         /// Path to server.toml
@@ -271,6 +277,13 @@ fn main() -> anyhow::Result<()> {
             config,
             print_fingerprint,
         } => match sub {
+            Some(ServerSubcommand::PreviewConfig { config }) => {
+                let cfg = portlink::config::ServerConfig::load(Some(&config))
+                    .map_err(|_| anyhow::anyhow!("could not load valid server configuration"))?;
+                let preview = portlink::server::preview::preview(&cfg)?;
+                println!("{}", serde_json::to_string_pretty(&preview)?);
+                Ok(())
+            }
             Some(ServerSubcommand::ResetPassword {
                 config: sub_cfg,
                 username,

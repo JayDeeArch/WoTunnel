@@ -142,6 +142,12 @@ const DB_QUEUE_CAPACITY: usize = 256;
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send>;
 
+pub(crate) struct ConfigSnapshot {
+    pub clients: Vec<ClientRow>,
+    pub forwards: Vec<ForwardRow>,
+    pub routes: Vec<HttpsRouteRow>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     tx: mpsc::Sender<DbJob>,
@@ -153,6 +159,86 @@ impl Store {
         let mut conn = Connection::open(&db_path)?;
         init_sqlite(&mut conn)?;
         Ok(Self::spawn_worker(conn))
+    }
+
+    /// Read all reconciliation inputs in one read-only SQLite transaction.
+    /// No migrations, worker, seeding or state creation.
+    pub(crate) fn config_snapshot(db_path: &Path) -> Result<ConfigSnapshot, StoreError> {
+        let metadata = match std::fs::symlink_metadata(db_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ConfigSnapshot {
+                    clients: vec![],
+                    forwards: vec![],
+                    routes: vec![],
+                });
+            }
+            Err(source) => {
+                return Err(StoreError::Io {
+                    path: db_path.to_owned(),
+                    source,
+                });
+            }
+        };
+        if !metadata.is_file() {
+            return Err(StoreError::Conflict(
+                "database is not a regular file".into(),
+            ));
+        }
+        for filename in ["portlink.db-wal", "portlink.db-shm", "portlink.db-journal"] {
+            let path = db_path.with_file_name(filename);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if !meta.is_file() => {
+                    return Err(StoreError::Conflict(
+                        "database sidecar is not a regular file".into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(StoreError::Io { path, source }),
+            }
+        }
+        let mut conn =
+            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")?;
+        let tx = conn.transaction()?;
+        let version: i64 = tx.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })?;
+        if version != LATEST_SCHEMA_VERSION {
+            return Err(StoreError::Conflict(
+                "config preview requires the current schema version".into(),
+            ));
+        }
+        let clients = tx
+            .prepare(
+                "SELECT id, name, token_hash, enabled, created_at, last_seen_at, last_ip, version
+                 FROM clients ORDER BY id",
+            )?
+            .query_map([], map_client_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let forwards = tx
+            .prepare(
+                "SELECT id, client_id, name, proto, bind_addr, public_port,
+                        target_host, target_port, proxy_protocol, allow_cidrs,
+                        max_conns, udp_idle_secs, unbind_when_offline, enabled, created_at
+                 FROM forwards ORDER BY id",
+            )?
+            .query_map([], map_forward_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let routes = tx
+            .prepare(
+                "SELECT id, client_id, name, hostname, target_host, target_port,
+                        allow_cidrs, preserve_host, max_conns, enabled, created_at
+                 FROM https_routes ORDER BY id",
+            )?
+            .query_map([], map_https_route_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ConfigSnapshot {
+            clients,
+            forwards,
+            routes,
+        })
     }
 
     pub fn open_in_memory() -> Result<Arc<Self>, StoreError> {
