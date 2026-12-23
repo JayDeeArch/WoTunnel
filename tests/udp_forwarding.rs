@@ -158,13 +158,20 @@ async fn udp_echo_multiple_peers_and_early_burst() {
     assert_eq!(from_b, public_addr);
     assert_eq!(&buf[..nb], b"hello-b");
 
-    target_task.abort();
-    client_sd.cancel();
-    let _ = client_task.await;
+    // Shut down while the two real UDP flows are still active. The server
+    // must release the listener and reap both flow tasks within its grace.
+    let rule_stats = harness.server.stats.rule("fwd_udp");
+    assert_eq!(rule_stats.active_udp_flows.load(Ordering::Relaxed), 2);
     harness
         .server
         .shutdown_and_wait(Duration::from_secs(2))
         .await;
+    assert_eq!(rule_stats.active_udp_flows.load(Ordering::Relaxed), 0);
+    let rebound = UdpSocket::bind(public_addr).await.unwrap();
+    assert_eq!(rebound.local_addr().unwrap(), public_addr);
+    target_task.abort();
+    client_sd.cancel();
+    let _ = client_task.await;
 }
 
 #[tokio::test]
