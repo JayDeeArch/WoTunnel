@@ -102,6 +102,9 @@ fn api_router() -> Router<Arc<AppState>> {
             post(api::api_toggle_https_route),
         )
         .route("/audit", get(api::api_audit))
+        .route("/audit/page", get(api::api_audit_page))
+        .route("/audit/export", get(api::api_audit_export))
+        .route("/audit/prune", post(api::api_audit_prune))
         .route(
             "/settings",
             get(api::api_get_settings).patch(api::api_update_settings),
