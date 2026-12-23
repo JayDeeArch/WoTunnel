@@ -40,6 +40,32 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test --all-targets --no-default-features --features client
 
+  msrv:
+    name: Rust 1.89 MSRV (${{ matrix.os }})
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cargo_args: --all-targets --all-features
+          - os: windows-latest
+            cargo_args: --all-targets --no-default-features --features client
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.89.0'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-1.89
+      - run: cargo check --locked ${{ matrix.cargo_args }}
+
+  release-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m unittest discover -s .github/scripts -p 'test_release.py'
+
   audit:
     runs-on: ubuntu-latest
     steps:

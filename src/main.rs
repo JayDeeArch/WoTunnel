@@ -62,6 +62,9 @@ enum Command {
         /// Path to server.toml or client.toml
         #[arg(short, long)]
         config: PathBuf,
+        /// Reject unknown TOML keys instead of warning
+        #[arg(long)]
+        strict: bool,
     },
     /// Back up a stopped server's SQLite database and managed TLS identity
     #[cfg(feature = "server")]
@@ -236,10 +239,29 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Command::ConfigCheck { mode, config } => {
-            let mode = mode.into();
+        Command::ConfigCheck {
+            mode,
+            config,
+            strict,
+        } => {
+            let mode = ServiceMode::from(mode);
             let config = portlink::service::resolve_config_path(&config)?;
-            portlink::service::validate_config(mode, &config)?;
+            if strict {
+                match mode {
+                    #[cfg(feature = "server")]
+                    ServiceMode::Server => {
+                        portlink::config::ServerConfig::load_with_strict(Some(&config), true)?;
+                    }
+                    #[cfg(feature = "client")]
+                    ServiceMode::Client => {
+                        portlink::config::ClientConfig::load_with_strict(Some(&config), true)?;
+                    }
+                    #[cfg(not(all(feature = "server", feature = "client")))]
+                    _ => portlink::service::validate_config(mode, &config)?,
+                }
+            } else {
+                portlink::service::validate_config(mode, &config)?;
+            }
             println!("Valid {mode} configuration: {}", config.display());
             Ok(())
         }

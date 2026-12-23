@@ -124,11 +124,14 @@ pub enum StoreError {
     UnsupportedSchema(i64),
 }
 
+// Limit queued work; callers asynchronously wait for capacity rather than growing the queue.
+const DB_QUEUE_CAPACITY: usize = 256;
+
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send>;
 
 #[derive(Clone)]
 pub struct Store {
-    tx: mpsc::UnboundedSender<DbJob>,
+    tx: mpsc::Sender<DbJob>,
 }
 
 impl Store {
@@ -146,7 +149,7 @@ impl Store {
     }
 
     fn spawn_worker(mut conn: Connection) -> Arc<Self> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<DbJob>();
+        let (tx, mut rx) = mpsc::channel::<DbJob>(DB_QUEUE_CAPACITY);
         std::thread::Builder::new()
             .name("portlink-sqlite".into())
             .spawn(move || {
@@ -169,7 +172,7 @@ impl Store {
             let res = f(conn);
             let _ = reply_tx.send(res);
         });
-        self.tx.send(job).map_err(|_| StoreError::Closed)?;
+        self.tx.send(job).await.map_err(|_| StoreError::Closed)?;
         reply_rx.await.map_err(|_| StoreError::Closed)?
     }
 
@@ -1195,6 +1198,30 @@ fn map_client_name_conflict(
 mod tests {
     use super::*;
     use crate::config::parse_client_token;
+
+    #[tokio::test]
+    async fn database_queue_waits_for_capacity_without_growing() {
+        let store = Store::open_in_memory().unwrap();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        store
+            .tx
+            .send(Box::new(move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }))
+            .await
+            .unwrap_or_else(|_| panic!("worker closed"));
+        entered_rx.await.unwrap();
+        for _ in 0..DB_QUEUE_CAPACITY {
+            assert!(store.tx.try_send(Box::new(|_| {})).is_ok());
+        }
+        let mut pending = Box::pin(store.exec(|_| Ok(42)));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(store.tx.capacity(), 0);
+        release_tx.send(()).unwrap();
+        assert_eq!(pending.await.unwrap(), 42);
+    }
 
     #[test]
     fn migrations_skip_applied_sql_and_roll_back_on_error() {
