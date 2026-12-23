@@ -9,8 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 const DB_NAME: &str = "portlink.db";
-const TLS_PAIRS: [(&str, &str); 2] =
-    [("cert.pem", "key.pem"), ("https_cert.pem", "https_key.pem")];
+const TLS_PAIRS: [(&str, &str); 2] = [("cert.pem", "key.pem"), ("https_cert.pem", "https_key.pem")];
+const INCOMPLETE: &str = ".portlink-incomplete";
 const MAX_PEM_BYTES: u64 = 16 * 1024 * 1024;
 
 fn regular_file(path: &Path) -> Result<bool> {
@@ -45,6 +45,9 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 
 fn open_snapshot(path: &Path) -> Result<Connection> {
     ensure!(regular_file(path)?, "database file is missing");
+    for suffix in ["-wal", "-shm", "-journal"] {
+        regular_file(&path.with_file_name(format!("{DB_NAME}{suffix}")))?;
+    }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| anyhow::anyhow!("could not open SQLite database read-only"))?;
     conn.execute_batch("PRAGMA trusted_schema = OFF;")
@@ -61,11 +64,20 @@ fn validate_db(conn: &Connection) -> Result<()> {
             return Ok(false);
         }
         let version: i64 =
-            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
+            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })?;
         if !(1..=crate::server::store::LATEST_SCHEMA_VERSION).contains(&version) {
             return Ok(false);
         }
-        for table in ["clients", "forwards", "admin_users", "audit_log", "settings"] {
+        for table in [
+            "clients",
+            "forwards",
+            "admin_users",
+            "audit_log",
+            "settings",
+            "traffic_hourly",
+        ] {
             if !conn
                 .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
                 .exists([table])?
@@ -75,7 +87,9 @@ fn validate_db(conn: &Connection) -> Result<()> {
         }
         if version >= 2
             && !conn
-                .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'https_routes'")?
+                .prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'https_routes'",
+                )?
                 .exists([])?
         {
             return Ok(false);
@@ -146,10 +160,24 @@ fn copy_validated_snapshot(source: &Path, destination: &Path, external_tls: bool
     #[cfg(unix)]
     {
         File::open(destination)?.sync_all()?;
-        File::open(destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?
-            .sync_all()?;
+        File::open(
+            destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?
+        .sync_all()?;
     }
     Ok(())
+}
+
+/// Refuse to read or start from an interrupted backup/restore.
+pub fn ensure_complete(directory: &Path) -> Result<()> {
+    match fs::symlink_metadata(directory.join(INCOMPLETE)) {
+        Ok(_) => bail!("incomplete backup or restore; do not use this directory"),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Make a validated snapshot in a newly-created directory. The caller must stop
@@ -160,11 +188,15 @@ pub fn copy_state(source: &Path, destination: &Path, external_tls: bool) -> Resu
         fs::symlink_metadata(source)?.is_dir(),
         "source must be a real directory"
     );
+    ensure_complete(source)?;
     create_private_dir(destination).context("destination must be a new directory")?;
-    let result = copy_validated_snapshot(source, destination, external_tls);
-    if result.is_err() {
-        // Only remove the directory created by this invocation.
-        let _ = fs::remove_dir_all(destination);
-    }
-    result
+    let marker = destination.join(INCOMPLETE);
+    new_private_file(&marker)?.sync_all()?;
+    #[cfg(unix)]
+    File::open(destination)?.sync_all()?;
+    copy_validated_snapshot(source, destination, external_tls)?;
+    fs::remove_file(marker)?;
+    #[cfg(unix)]
+    File::open(destination)?.sync_all()?;
+    Ok(())
 }
