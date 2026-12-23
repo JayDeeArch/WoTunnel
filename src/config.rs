@@ -868,13 +868,16 @@ fn load_toml_file<T: serde::de::DeserializeOwned + Serialize>(
     // Both config types serialize every supported TOML field (including
     // populated optional fields). Comparing the parsed input with that
     // representation avoids maintaining a second field-name schema.
-    let known = toml::Value::try_from(&config).map_err(|_| {
-        ConfigError::Validation("could not inspect configuration keys".into())
-    })?;
+    let known = toml::Value::try_from(&config)
+        .map_err(|_| ConfigError::Validation("could not inspect configuration keys".into()))?;
     let mut unknown = Vec::new();
     collect_unknown_keys(&raw, &known, "", &mut unknown);
     if !unknown.is_empty() {
-        let message = format!("unknown TOML keys in {}: {}", path.display(), unknown.join(", "));
+        let message = format!(
+            "unknown TOML keys in {}: {}",
+            path.display(),
+            unknown.join(", ")
+        );
         if strict {
             return Err(ConfigError::Validation(message));
         }
