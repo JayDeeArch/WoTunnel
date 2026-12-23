@@ -1569,10 +1569,15 @@
   }
 
   let refreshTimer = null;
+  let snapshotSequence = 0;
+  let appliedSnapshotSequence = 0;
   async function refreshSnapshot() {
     if (!IS_AUTHED) return null;
+    const sequence = ++snapshotSequence;
     try {
       const snap = await api('/api/v1/snapshot');
+      if (sequence < appliedSnapshotSequence) return snap;
+      appliedSnapshotSequence = sequence;
       cachedSnapshot = snap;
       updateShellCounters(snap.dashboard);
       if (PAGE === 'dashboard') {
@@ -1595,7 +1600,8 @@
   }
 
   function scheduleSnapshotRefresh() {
-    if (refreshTimer) window.clearTimeout(refreshTimer);
+    // Do not postpone the refresh indefinitely under a busy event stream.
+    if (refreshTimer !== null) return;
     refreshTimer = window.setTimeout(() => {
       refreshTimer = null;
       refreshSnapshot();
@@ -1613,8 +1619,24 @@
     };
 
     const es = new EventSource('/api/v1/events');
-    es.addEventListener('open', () => setSseState(true, 'Live Telemetry'));
-    es.addEventListener('error', () => setSseState(false, 'Reconnecting'));
+    es.addEventListener('open', () => {
+      setSseState(true, 'Live Telemetry');
+      scheduleSnapshotRefresh();
+    });
+    es.addEventListener('error', () => {
+      setSseState(false, 'Reconnecting');
+      if (es.readyState === EventSource.CLOSED) {
+        // A 401 on reconnect can end EventSource without a terminal event.
+        // The normal API auth handler redirects only on confirmed expiry.
+        api('/api/v1/auth/me').catch(() => {});
+      }
+    });
+    es.addEventListener('resync', scheduleSnapshotRefresh);
+    es.addEventListener('session-expired', () => {
+      es.close();
+      setSseState(false, 'Session expired');
+      location.href = '/login';
+    });
     es.addEventListener('event', () => {
       scheduleSnapshotRefresh();
     });
