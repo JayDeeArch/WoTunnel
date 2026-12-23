@@ -65,7 +65,10 @@ struct CriticalTaskGuard {
 impl Drop for CriticalTaskGuard {
     fn drop(&mut self) {
         if !self.shutdown.is_cancelled() {
-            error!(task = self.name, "critical listener exited unexpectedly; shutting down");
+            error!(
+                task = self.name,
+                "critical listener exited unexpectedly; shutting down"
+            );
             self.failed.store(true, Ordering::Release);
             self.ready.store(false, Ordering::Release);
             self.shutdown.cancel();
@@ -302,54 +305,66 @@ impl RunningServer {
 
         let app = build_app(app_state.clone());
         let web_shutdown = shutdown.clone();
-        let web_task = spawn_critical("web", async move {
-            let make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
-            if let Err(e) = axum::serve(web_listener, make_svc)
-                .with_graceful_shutdown(async move {
-                    web_shutdown.cancelled().await;
-                })
-                .await
-            {
-                error!(error = %e, "web server exited with error");
-            }
-        }, &ready, &critical_failed, &shutdown);
+        let web_task = spawn_critical(
+            "web",
+            async move {
+                let make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
+                if let Err(e) = axum::serve(web_listener, make_svc)
+                    .with_graceful_shutdown(async move {
+                        web_shutdown.cancelled().await;
+                    })
+                    .await
+                {
+                    error!(error = %e, "web server exited with error");
+                }
+            },
+            &ready,
+            &critical_failed,
+            &shutdown,
+        );
 
         let accept_registry = registry.clone();
         let accept_tls = tls_mat.tls_config.clone();
         let accept_shutdown = shutdown.clone();
-        let accept_task = spawn_critical("control", async move {
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    _ = accept_shutdown.cancelled() => break,
-                    Some(result) = connections.join_next(), if !connections.is_empty() => {
-                        if let Err(err) = result {
-                            error!(%err, "control connection task failed");
-                        }
-                    }
-                    res = control_listener.accept() => {
-                        match res {
-                            Ok((tcp, _)) => {
-                                let reg = accept_registry.clone();
-                                let tls = accept_tls.clone();
-                                let sd = accept_shutdown.clone();
-                                connections.spawn(reg.handle_control_connection(tcp, tls, sd));
+        let accept_task = spawn_critical(
+            "control",
+            async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        _ = accept_shutdown.cancelled() => break,
+                        Some(result) = connections.join_next(), if !connections.is_empty() => {
+                            if let Err(err) = result {
+                                error!(%err, "control connection task failed");
                             }
-                            Err(e) => {
-                                error!(error = %e, "control accept error");
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        res = control_listener.accept() => {
+                            match res {
+                                Ok((tcp, _)) => {
+                                    let reg = accept_registry.clone();
+                                    let tls = accept_tls.clone();
+                                    let sd = accept_shutdown.clone();
+                                    connections.spawn(reg.handle_control_connection(tcp, tls, sd));
+                                }
+                                Err(e) => {
+                                    error!(error = %e, "control accept error");
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
                             }
                         }
                     }
                 }
-            }
-            drop(control_listener);
-            while let Some(result) = connections.join_next().await {
-                if let Err(err) = result {
-                    error!(%err, "control connection task failed during shutdown");
+                drop(control_listener);
+                while let Some(result) = connections.join_next().await {
+                    if let Err(err) = result {
+                        error!(%err, "control connection task failed during shutdown");
+                    }
                 }
-            }
-        }, &ready, &critical_failed, &shutdown);
+            },
+            &ready,
+            &critical_failed,
+            &shutdown,
+        );
 
         info!(
             %control_addr,
@@ -391,7 +406,8 @@ impl RunningServer {
         self.app_state.ready.store(false, Ordering::Release);
         if timeout_at(
             deadline,
-            self.registry.kick_all(crate::proto::KickReason::ServerShutdown),
+            self.registry
+                .kick_all(crate::proto::KickReason::ServerShutdown),
         )
         .await
         .is_err()
@@ -442,7 +458,13 @@ mod supervision_tests {
         let ready = Arc::new(AtomicBool::new(true));
         let failed = Arc::new(AtomicBool::new(false));
         let shutdown = CancellationToken::new();
-        let task = spawn_critical("test", async { panic!("simulated worker failure") }, &ready, &failed, &shutdown);
+        let task = spawn_critical(
+            "test",
+            async { panic!("simulated worker failure") },
+            &ready,
+            &failed,
+            &shutdown,
+        );
         assert!(task.await.unwrap_err().is_panic());
         assert!(shutdown.is_cancelled());
         assert!(!ready.load(Ordering::Acquire));
@@ -455,7 +477,13 @@ mod supervision_tests {
         let failed = Arc::new(AtomicBool::new(false));
         let shutdown = CancellationToken::new();
         let cancel = shutdown.clone();
-        let task = spawn_critical("test", async move { cancel.cancelled().await }, &ready, &failed, &shutdown);
+        let task = spawn_critical(
+            "test",
+            async move { cancel.cancelled().await },
+            &ready,
+            &failed,
+            &shutdown,
+        );
         shutdown.cancel();
         task.await.unwrap();
         assert!(!failed.load(Ordering::Acquire));
@@ -480,6 +508,8 @@ mod supervision_tests {
             while Arc::strong_count(&marker) != 1 {
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }
