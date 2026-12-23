@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 
@@ -61,37 +62,11 @@ pub async fn run_udp_accept_loop(socket: Arc<UdpSocket>, ctx: UdpAcceptCtx) {
     let flows: Arc<DashMap<SocketAddr, Arc<UdpFlowEntry>>> = Arc::new(DashMap::new());
     let epoch = Instant::now();
 
-    let sweeper_flows = flows.clone();
-    let sweeper_cancel = ctx.cancel.clone();
     let idle_secs = ctx.udp_idle_secs.max(1);
     let sweep_period = Duration::from_secs(idle_secs.min(5));
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(sweep_period);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                _ = sweeper_cancel.cancelled() => break,
-                _ = tick.tick() => {
-                    let now = epoch.elapsed().as_secs();
-                    let mut expired: Vec<(SocketAddr, Arc<UdpFlowEntry>)> = Vec::new();
-                    for item in sweeper_flows.iter() {
-                        let last = item.value().last_activity_secs.load(Ordering::Relaxed);
-                        if now.saturating_sub(last) >= idle_secs {
-                            expired.push((*item.key(), item.value().clone()));
-                        }
-                    }
-                    for (key, entry) in expired {
-                        if sweeper_flows
-                            .remove_if(&key, |_, current| Arc::ptr_eq(current, &entry))
-                            .is_some()
-                        {
-                            entry.cancel.cancel();
-                        }
-                    }
-                }
-            }
-        }
-    });
+    let mut tick = tokio::time::interval(sweep_period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tasks = JoinSet::new();
 
     let mut buf = vec![0u8; MAX_UDP_PAYLOAD];
     loop {
@@ -99,6 +74,31 @@ pub async fn run_udp_accept_loop(socket: Arc<UdpSocket>, ctx: UdpAcceptCtx) {
             _ = ctx.cancel.cancelled() => {
                 debug!(rule_id = %ctx.rule_id, "UDP accept loop cancelled");
                 break;
+            }
+            _ = tick.tick() => {
+                let now = epoch.elapsed().as_secs();
+                let mut expired: Vec<(SocketAddr, Arc<UdpFlowEntry>)> = Vec::new();
+                for item in flows.iter() {
+                    let last = item.value().last_activity_secs.load(Ordering::Relaxed);
+                    if now.saturating_sub(last) >= idle_secs {
+                        expired.push((*item.key(), item.value().clone()));
+                    }
+                }
+                for (key, entry) in expired {
+                    if flows
+                        .remove_if(&key, |_, current| Arc::ptr_eq(current, &entry))
+                        .is_some()
+                    {
+                        entry.cancel.cancel();
+                    }
+                }
+                continue;
+            }
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(err) = result {
+                    error!(rule_id = %ctx.rule_id, %err, "UDP flow task failed");
+                }
+                continue;
             }
             res = socket.recv_from(&mut buf) => {
                 match res {
@@ -195,9 +195,13 @@ pub async fn run_udp_accept_loop(socket: Arc<UdpSocket>, ctx: UdpAcceptCtx) {
                 epoch,
                 cancel: flow_cancel,
             };
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let _guard = FlowCounterGuard::new(flow_ctx.stats.clone());
-                run_udp_flow_task(flow_ctx).await;
+                let cancel = flow_ctx.cancel.clone();
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = run_udp_flow_task(flow_ctx) => {}
+                }
                 task_flows.remove_if(&canonical_peer, |_, cur| Arc::ptr_eq(cur, &new_entry));
             });
         }
@@ -207,6 +211,12 @@ pub async fn run_udp_accept_loop(socket: Arc<UdpSocket>, ctx: UdpAcceptCtx) {
         item.value().cancel.cancel();
     }
     flows.clear();
+    drop(socket);
+    while let Some(result) = tasks.join_next().await {
+        if let Err(err) = result {
+            error!(rule_id = %ctx.rule_id, %err, "UDP flow task failed during shutdown");
+        }
+    }
 }
 
 struct UdpFlowTaskCtx {

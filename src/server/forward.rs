@@ -1,10 +1,14 @@
 use dashmap::DashMap;
+use futures_util::FutureExt;
 use ipnet::IpNet;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -107,6 +111,7 @@ pub struct ActiveForward {
     pub local_tcp_addr: Option<SocketAddr>,
     pub local_udp_addr: Option<SocketAddr>,
     cancel: CancellationToken,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 struct BoundSockets {
@@ -482,6 +487,11 @@ impl ForwardManager {
     }
 
     pub fn runtime_state(&self, rule_id: &str) -> RuleRuntimeState {
+        if self.forwards.get(rule_id).is_some_and(|entry| {
+            !entry.cancel.is_cancelled() && entry.tasks.iter().any(JoinHandle::is_finished)
+        }) {
+            return RuleRuntimeState::BindError("listener task exited unexpectedly".into());
+        }
         self.runtime_states
             .get(rule_id)
             .map(|e| e.value().clone())
@@ -500,11 +510,35 @@ impl ForwardManager {
             .and_then(|entry| entry.local_udp_addr)
     }
 
+    /// Disabled rules and client sessions being offline are not listener failures.
+    pub fn listeners_healthy(&self) -> bool {
+        !self
+            .runtime_states
+            .iter()
+            .any(|entry| matches!(entry.value(), RuleRuntimeState::BindError(_)))
+            && !self.forwards.iter().any(|entry| {
+                !entry.cancel.is_cancelled() && entry.tasks.iter().any(JoinHandle::is_finished)
+            })
+    }
+
     pub fn stop_all(&self) {
-        for entry in self.forwards.iter() {
-            entry.cancel.cancel();
+        drop(self.stop_all_and_take_tasks());
+    }
+
+    pub(crate) fn stop_all_and_take_tasks(&self) -> Vec<JoinHandle<()>> {
+        let ids: Vec<_> = self
+            .forwards
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut tasks = Vec::new();
+        for id in ids {
+            if let Some((_, entry)) = self.forwards.remove(&id) {
+                entry.cancel.cancel();
+                tasks.extend(entry.tasks);
+            }
         }
-        self.forwards.clear();
+        tasks
     }
 
     fn stop_single(&self, id: &str) {
@@ -608,6 +642,7 @@ impl ForwardManager {
         let rule_stats = self.stats.rule(&spec.id);
         let mut local_tcp_addr = None;
         let mut local_udp_addr = None;
+        let mut tasks = Vec::new();
 
         if let Some(listener) = sockets.tcp {
             local_tcp_addr = listener.local_addr().ok();
@@ -629,7 +664,12 @@ impl ForwardManager {
                 sem,
                 cancel: cancel.clone(),
             };
-            tokio::spawn(run_tcp_accept_loop(listener, ctx));
+            tasks.push(spawn_listener(
+                &spec.id,
+                "TCP",
+                cancel.clone(),
+                run_tcp_accept_loop(listener, ctx),
+            ));
         }
 
         if let Some(udp_sock) = sockets.udp {
@@ -651,7 +691,12 @@ impl ForwardManager {
                 stats: rule_stats,
                 cancel: cancel.clone(),
             };
-            tokio::spawn(run_udp_accept_loop(udp_sock, ctx));
+            tasks.push(spawn_listener(
+                &spec.id,
+                "UDP",
+                cancel.clone(),
+                run_udp_accept_loop(udp_sock, ctx),
+            ));
         }
 
         self.runtime_states
@@ -663,9 +708,26 @@ impl ForwardManager {
                 local_tcp_addr,
                 local_udp_addr,
                 cancel,
+                tasks,
             },
         );
     }
+}
+
+fn spawn_listener(
+    rule_id: &str,
+    protocol: &'static str,
+    cancel: CancellationToken,
+    future: impl Future<Output = ()> + Send + 'static,
+) -> JoinHandle<()> {
+    let rule_id = rule_id.to_owned();
+    tokio::spawn(async move {
+        if AssertUnwindSafe(future).catch_unwind().await.is_err() {
+            error!(%rule_id, %protocol, "forward listener panicked");
+        } else if !cancel.is_cancelled() {
+            error!(%rule_id, %protocol, "forward listener exited unexpectedly");
+        }
+    })
 }
 
 struct TcpAcceptCtx {
@@ -680,11 +742,17 @@ struct TcpAcceptCtx {
 }
 
 async fn run_tcp_accept_loop(listener: TcpListener, ctx: TcpAcceptCtx) {
+    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             _ = ctx.cancel.cancelled() => {
                 debug!(rule_id = %ctx.rule_id, "TCP accept loop cancelled");
                 break;
+            }
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(err) = result {
+                    error!(rule_id = %ctx.rule_id, %err, "forward connection task failed");
+                }
             }
             accepted = listener.accept() => {
                 let (visitor, peer_raw) = match accepted {
@@ -732,11 +800,17 @@ async fn run_tcp_accept_loop(listener: TcpListener, ctx: TcpAcceptCtx) {
                     cancel: ctx.cancel.child_token(),
                 };
 
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let _permit = permit;
                     handle_visitor_tcp(visitor_ctx).await;
                 });
             }
+        }
+    }
+    drop(listener);
+    while let Some(result) = connections.join_next().await {
+        if let Err(err) = result {
+            error!(rule_id = %ctx.rule_id, %err, "forward connection task failed during shutdown");
         }
     }
 }
@@ -826,5 +900,59 @@ async fn handle_visitor_tcp(ctx: VisitorTcpCtx) {
                 debug!(%rule_id, %peer, error = %e, "TCP relay ended with I/O error");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn forward_listener_health_tracks_liveness_not_client_online_status() {
+        let stats = Arc::new(ServerStats::default());
+        let registry = SessionRegistry::new(&[], Vec::new(), stats.clone(), 16, 16);
+        let manager = ForwardManager::new(registry, stats, 16, 16);
+        let shutdown = CancellationToken::new();
+        let spec = ForwardSpec {
+            id: "health-test".into(),
+            client_id: "offline".into(),
+            name: "test".into(),
+            proto: Proto::Tcp,
+            bind_addr: "127.0.0.1".parse().unwrap(),
+            public_port: 0,
+            target_host: "127.0.0.1".into(),
+            target_port: 1,
+            proxy_protocol: ProxyProtocol::Off,
+            allow_cidrs: Vec::new(),
+            max_conns: 16,
+            udp_idle_secs: 30,
+            unbind_when_offline: false,
+            enabled: true,
+        };
+        let bound = ForwardManager::bind_sockets(&spec).await.unwrap();
+        manager.spawn_bound(spec, bound, &shutdown);
+        assert!(manager.listeners_healthy());
+        assert_eq!(
+            manager.runtime_state("health-test"),
+            RuleRuntimeState::Active
+        );
+
+        manager.forwards.get("health-test").unwrap().tasks[0].abort();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while manager.listeners_healthy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            manager.runtime_state("health-test"),
+            RuleRuntimeState::BindError(_)
+        ));
+        manager.stop_single("health-test");
+        manager
+            .runtime_states
+            .insert("health-test".into(), RuleRuntimeState::Disabled);
+        assert!(manager.listeners_healthy());
     }
 }
