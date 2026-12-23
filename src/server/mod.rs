@@ -1,6 +1,7 @@
 pub mod control;
 pub mod forward;
 pub mod https_proxy;
+pub mod preview;
 pub mod stats;
 pub mod store;
 pub mod udp;
