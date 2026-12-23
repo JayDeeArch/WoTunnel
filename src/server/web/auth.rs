@@ -398,7 +398,10 @@ mod tests {
         }
         let last_seen = store.sessions.get(&session.id).unwrap().last_seen;
         assert!(store.is_active(&session.id));
-        assert_eq!(store.sessions.get(&session.id).unwrap().last_seen, last_seen);
+        assert_eq!(
+            store.sessions.get(&session.id).unwrap().last_seen,
+            last_seen
+        );
 
         store.sessions.get_mut(&session.id).unwrap().last_seen =
             Instant::now() - SESSION_IDLE_TTL - Duration::from_secs(1);
