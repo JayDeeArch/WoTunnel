@@ -85,16 +85,12 @@ fn validate_db(conn: &Connection) -> Result<()> {
                 return Ok(false);
             }
         }
-        if version >= 2
-            && !conn
+        Ok(version < 2
+            || conn
                 .prepare(
                     "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'https_routes'",
                 )?
-                .exists([])?
-        {
-            return Ok(false);
-        }
-        Ok(true)
+                .exists([])?)
     };
     ensure!(
         check().unwrap_or(false),
@@ -111,6 +107,7 @@ fn read_pem(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
+#[allow(deprecated)] // Match the server's ring provider.
 fn validate_tls(cert: &[u8], key: &[u8]) -> Result<()> {
     let certs = CertificateDer::pem_slice_iter(cert)
         .collect::<Result<Vec<_>, _>>()
