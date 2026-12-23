@@ -231,7 +231,9 @@ fn main() -> anyhow::Result<()> {
             external_tls,
         } => {
             portlink::server::backup::copy_state(&from, &to, external_tls)?;
-            println!("Restore validated successfully. Configure the new data directory before starting.");
+            println!(
+                "Restore validated successfully. Configure the new data directory before starting."
+            );
             Ok(())
         }
         Command::ConfigCheck { mode, config } => {
@@ -254,6 +256,7 @@ fn main() -> anyhow::Result<()> {
             }) => {
                 let path = sub_cfg.or(config);
                 let cfg = portlink::config::ServerConfig::load(path.as_deref())?;
+                portlink::server::backup::ensure_complete(&cfg.server.data_dir)?;
                 let rt = build_runtime(1)?;
                 rt.block_on(async move {
                     let db_path = cfg.server.data_dir.join("portlink.db");
@@ -268,6 +271,7 @@ fn main() -> anyhow::Result<()> {
             }
             None => {
                 let cfg = portlink::config::ServerConfig::load(config.as_deref())?;
+                portlink::server::backup::ensure_complete(&cfg.server.data_dir)?;
                 if print_fingerprint {
                     let mat = portlink::transport::tls_yamux::load_or_generate_server_tls(
                         &cfg.tls,
