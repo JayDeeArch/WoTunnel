@@ -903,7 +903,9 @@ impl Store {
         let limit = query.limit.unwrap_or(100).clamp(1, 200);
         let search = query.search.unwrap_or_default().trim().to_owned();
         if search.len() > 256 || query.before.is_some_and(|id| id <= 0) {
-            return Err(StoreError::Conflict("invalid audit search or cursor".into()));
+            return Err(StoreError::Conflict(
+                "invalid audit search or cursor".into(),
+            ));
         }
         self.exec(move |conn| {
             let tx = conn.transaction()?;
