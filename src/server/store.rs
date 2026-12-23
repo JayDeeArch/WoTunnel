@@ -150,9 +150,7 @@ impl Store {
 
     /// Read all reconciliation inputs in one read-only SQLite transaction.
     /// No migrations, worker, seeding or state creation.
-    pub(crate) fn config_snapshot(
-        db_path: &Path,
-    ) -> Result<ConfigSnapshot, StoreError> {
+    pub(crate) fn config_snapshot(db_path: &Path) -> Result<ConfigSnapshot, StoreError> {
         let metadata = match std::fs::symlink_metadata(db_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -170,13 +168,17 @@ impl Store {
             }
         };
         if !metadata.is_file() {
-            return Err(StoreError::Conflict("database is not a regular file".into()));
+            return Err(StoreError::Conflict(
+                "database is not a regular file".into(),
+            ));
         }
         for filename in ["portlink.db-wal", "portlink.db-shm", "portlink.db-journal"] {
             let path = db_path.with_file_name(filename);
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if !meta.is_file() => {
-                    return Err(StoreError::Conflict("database sidecar is not a regular file".into()));
+                    return Err(StoreError::Conflict(
+                        "database sidecar is not a regular file".into(),
+                    ));
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
