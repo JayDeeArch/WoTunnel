@@ -105,7 +105,9 @@ jobs:
           mkdir -p dist stage
           cp "target/release/${{ matrix.binary }}" stage/
           cp README.md stage/
-          tar -C stage -czf "dist/${{ matrix.artifact }}.tar.gz" .
+          # Normalize archive metadata so identical builds can be resumed safely.
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C stage -cf - . | gzip -n > "dist/${{ matrix.artifact }}.tar.gz"
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
@@ -114,6 +116,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
           Copy-Item "target/release/${{ matrix.binary }}" stage/
           Copy-Item README.md stage/
+          Get-ChildItem stage -File | ForEach-Object {
+            $_.LastWriteTime = [datetime]'1980-01-01T00:00:00'
+          }
           Compress-Archive -Path stage/* -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
 
       - name: Upload build artifact
