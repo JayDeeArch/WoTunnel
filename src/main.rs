@@ -63,6 +63,32 @@ enum Command {
         #[arg(short, long)]
         config: PathBuf,
     },
+    /// Back up a stopped server's SQLite database and managed TLS identity
+    #[cfg(feature = "server")]
+    Backup {
+        /// Existing server data directory
+        #[arg(long)]
+        from: PathBuf,
+        /// New backup directory (must not exist)
+        #[arg(long)]
+        to: PathBuf,
+        /// Allow missing managed control identity when using external TLS files
+        #[arg(long)]
+        external_tls: bool,
+    },
+    /// Restore a backup to a new offline server data directory
+    #[cfg(feature = "server")]
+    Restore {
+        /// Existing backup directory
+        #[arg(long)]
+        from: PathBuf,
+        /// New data directory (must not exist)
+        #[arg(long)]
+        to: PathBuf,
+        /// Allow missing managed control identity when using external TLS files
+        #[arg(long)]
+        external_tls: bool,
+    },
     /// Print build version, protocol version, and enabled features
     Version,
 }
@@ -188,6 +214,26 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Service { sub } => handle_service(sub),
+        #[cfg(feature = "server")]
+        Command::Backup {
+            from,
+            to,
+            external_tls,
+        } => {
+            portlink::server::backup::copy_state(&from, &to, external_tls)?;
+            println!("Backup validated successfully. Keep it private.");
+            Ok(())
+        }
+        #[cfg(feature = "server")]
+        Command::Restore {
+            from,
+            to,
+            external_tls,
+        } => {
+            portlink::server::backup::copy_state(&from, &to, external_tls)?;
+            println!("Restore validated successfully. Configure the new data directory before starting.");
+            Ok(())
+        }
         Command::ConfigCheck { mode, config } => {
             let mode = mode.into();
             let config = portlink::service::resolve_config_path(&config)?;
