@@ -71,7 +71,7 @@ fn render_unit(exe: &Path, mode: ServiceMode, config: &Path, name: &str) -> Resu
          After=network-online.target\n\
          \n\
          [Service]\n\
-         Type=simple\n\
+         Type=exec\n\
          ExecStart={cmd}\n\
          WorkingDirectory={workdir}\n\
          Restart=always\n\
@@ -286,7 +286,15 @@ fn install_with(manager: &mut Manager<'_>, path: &Path, contents: &str, name: &s
         };
         if activation_attempted {
             record(manager(&["stop", &unit]).map(|_| ()));
-            record(check_stopped(manager, &unit));
+            let stopped = check_stopped(manager, &unit);
+            if stopped.is_err() && backup.is_none() {
+                record(stopped);
+                bail!(
+                    "service setup failed: {error:#}; rollback incomplete, new unit retained: {}",
+                    errors.join("; ")
+                );
+            }
+            record(stopped);
             if before.enabled != "enabled" {
                 record(manager(&["disable", &unit]).map(|_| ()));
             }
@@ -301,6 +309,21 @@ fn install_with(manager: &mut Manager<'_>, path: &Path, contents: &str, name: &s
                 record(manager(&["restart", &unit]).map(|_| ()));
             }
         }
+        record((|| -> Result<()> {
+            let after = get_state(manager, &unit)?;
+            if backup.is_none() {
+                if after.load != "not-found" || after.active != "inactive" {
+                    bail!("{unit} remains loaded or running after rollback");
+                }
+            } else if after.enabled != before.enabled
+                || (before.active == "active" && after.active != "active")
+                || (before.active != "active"
+                    && !matches!(after.active.as_str(), "inactive" | "failed"))
+            {
+                bail!("{unit} did not return to its previous enabled/active state");
+            }
+            Ok(())
+        })());
         if errors.is_empty() {
             return Err(error).context("service setup failed; previous configuration restored");
         }
@@ -476,6 +499,7 @@ mod tests {
                     if restarts == 1 {
                         bail!("simulated startup failure");
                     }
+                    stopped = false;
                     Ok(String::new())
                 }
                 _ => Ok(String::new()),
@@ -496,8 +520,45 @@ mod tests {
                 "daemon-reload",
                 "enable",
                 "restart",
+                "show",
             ]
         );
+    }
+
+    #[test]
+    fn failed_upgrade_keeps_previously_disabled_unit_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("portlink.service");
+        std::fs::write(&path, OLD_UNIT).unwrap();
+        let mut enabled = false;
+        let mut restarted = 0;
+        let mut manager = |args: &[&str]| -> Result<String> {
+            match args[0] {
+                "show" => Ok(state(
+                    "loaded",
+                    "inactive",
+                    if enabled { "enabled" } else { "disabled" },
+                )),
+                "enable" => {
+                    enabled = true;
+                    Ok(String::new())
+                }
+                "disable" => {
+                    enabled = false;
+                    Ok(String::new())
+                }
+                "restart" => {
+                    restarted += 1;
+                    bail!("simulated startup failure");
+                }
+                _ => Ok(String::new()),
+            }
+        };
+        let error = install_with(&mut manager, &path, "new unit", "portlink").unwrap_err();
+        assert!(format!("{error:#}").contains("previous configuration restored"));
+        assert!(!enabled);
+        assert_eq!(restarted, 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), OLD_UNIT);
     }
 
     #[test]
