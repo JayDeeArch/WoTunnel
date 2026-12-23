@@ -20,13 +20,19 @@ fn assert_unknown_key(mode: &str, config: &str, key: &str) {
     let default = check_config(mode, config, false);
     let warning = String::from_utf8_lossy(&default.stderr);
     assert!(default.status.success(), "{warning}");
-    assert!(warning.contains("warning:") && warning.contains(key), "{warning}");
+    assert!(
+        warning.contains("warning:") && warning.contains(key),
+        "{warning}"
+    );
     assert!(!warning.contains("never-print-me"));
 
     let strict = check_config(mode, config, true);
     let error = String::from_utf8_lossy(&strict.stderr);
     assert!(!strict.status.success());
-    assert!(error.contains("unknown TOML keys") && error.contains(key), "{error}");
+    assert!(
+        error.contains("unknown TOML keys") && error.contains(key),
+        "{error}"
+    );
     assert!(!error.contains("never-print-me"));
 }
 
@@ -45,7 +51,8 @@ fn config_check_reports_client_nested_unknown_keys() {
 #[cfg(feature = "server")]
 #[test]
 fn config_check_reports_server_array_entry_unknown_keys() {
-    let valid = "[[clients]]\nid = \"test\"\nname = \"test\"\ntoken = \"plk_test_1234567890123456\"\n";
+    let valid =
+        "[[clients]]\nid = \"test\"\nname = \"test\"\ntoken = \"plk_test_1234567890123456\"\n";
     assert!(check_config("server", valid, true).status.success());
     assert_unknown_key(
         "server",
@@ -57,7 +64,8 @@ fn config_check_reports_server_array_entry_unknown_keys() {
 #[cfg(feature = "server")]
 #[test]
 fn config_check_reports_server_nested_tls_unknown_keys() {
-    let valid = "[https_proxy.tls]\nmode = \"files\"\ncert_path = \"cert.pem\"\nkey_path = \"key.pem\"\n";
+    let valid =
+        "[https_proxy.tls]\nmode = \"files\"\ncert_path = \"cert.pem\"\nkey_path = \"key.pem\"\n";
     assert!(check_config("server", valid, true).status.success());
     assert_unknown_key(
         "server",
