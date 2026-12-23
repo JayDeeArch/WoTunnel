@@ -224,7 +224,7 @@ pub fn load_or_generate_server_tls(
             std::fs::create_dir_all(data_dir)?;
             let cert_path = data_dir.join("cert.pem");
             let key_path = data_dir.join("key.pem");
-            if cert_path.exists() && key_path.exists() {
+            if generated_pair_exists(&cert_path, &key_path)? {
                 load_pem_pair(&cert_path, &key_path)?
             } else {
                 generate_and_save_self_signed(&cert_path, &key_path)?
@@ -235,6 +235,7 @@ pub fn load_or_generate_server_tls(
     let leaf = certs
         .first()
         .ok_or_else(|| TransportError::Tls("empty certificate chain".into()))?;
+    report_certificate_validity(leaf.as_ref(), "control");
     let hash = spki_sha256(leaf.as_ref())
         .ok_or_else(|| TransportError::Tls("failed to extract SPKI from certificate".into()))?;
     let spki_fingerprint = format_spki_fingerprint(&hash);
@@ -273,7 +274,7 @@ pub fn load_or_generate_https_proxy_tls(
                 std::fs::create_dir_all(data_dir)?;
                 let cert_path = data_dir.join("https_cert.pem");
                 let key_path = data_dir.join("https_key.pem");
-                if cert_path.exists() && key_path.exists() {
+                if generated_pair_exists(&cert_path, &key_path)? {
                     load_pem_pair(&cert_path, &key_path)?
                 } else {
                     let mut sans: Vec<String> = https_cfg
@@ -293,6 +294,9 @@ pub fn load_or_generate_https_proxy_tls(
             }
         };
 
+    if let Some(leaf) = certs.first() {
+        report_certificate_validity(leaf.as_ref(), "https_proxy");
+    }
     let provider = crypto_provider();
     let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -343,8 +347,10 @@ fn generate_and_save_self_signed_with_sans(
 
     let cert_pem = certified.cert.pem();
     let key_pem = certified.key_pair.serialize_pem();
-    std::fs::write(cert_path, cert_pem.as_bytes())?;
-    write_private_key_file(key_path, key_pem.as_bytes())?;
+    // The key must become durable first. If publishing the certificate fails,
+    // a restart detects the incomplete pair rather than generating a new key.
+    publish_new_tls_file(key_path, key_pem.as_bytes())?;
+    publish_new_tls_file(cert_path, cert_pem.as_bytes())?;
 
     let cert_der = CertificateDer::from(certified.cert.der().to_vec());
     let key_der = PrivateKeyDer::try_from(certified.key_pair.serialize_der())
@@ -354,23 +360,149 @@ fn generate_and_save_self_signed_with_sans(
 }
 
 #[cfg(feature = "server")]
-fn write_private_key_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+fn generated_pair_exists(cert_path: &Path, key_path: &Path) -> Result<bool, TransportError> {
+    fn present(path: &Path) -> Result<bool, TransportError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(TransportError::Tls(format!(
+                "generated TLS path is not a regular file: {}",
+                path.display()
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    match (present(cert_path)?, present(key_path)?) {
+        (true, true) => Ok(true),
+        (false, false) => Ok(false),
+        _ => Err(TransportError::Tls(format!(
+            "incomplete TLS pair: {} and {}; restore the original pair before restarting",
+            cert_path.display(),
+            key_path.display()
+        ))),
+    }
+}
+
+/// Publish a fully written file without replacing an existing identity file.
+/// Each individual file is atomic; interruption between the two files leaves
+/// an incomplete pair that startup rejects, never an identity that it rotates.
+#[cfg(feature = "server")]
+fn publish_new_tls_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let temp = path.with_file_name(format!(".portlink-tls-{:016x}.tmp", rand::random::<u64>()));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(contents)?;
-        Ok(())
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
+    let mut file = options.open(&temp)?;
+    let result = (|| {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        // Closing the handle before linking also works on Windows.
+        drop(file);
+        std::fs::hard_link(&temp, path)?;
+        std::fs::remove_file(&temp)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(feature = "server")]
+fn certificate_time(tlv: DerTlv<'_>) -> Option<time::OffsetDateTime> {
+    let (year, rest) = match tlv.tag {
+        0x17 if tlv.value.len() == 13 => {
+            let year = std::str::from_utf8(&tlv.value[..2])
+                .ok()?
+                .parse::<i32>()
+                .ok()?;
+            (
+                if year >= 50 { 1900 + year } else { 2000 + year },
+                &tlv.value[2..],
+            )
+        }
+        0x18 if tlv.value.len() == 15 => {
+            let year = std::str::from_utf8(&tlv.value[..4])
+                .ok()?
+                .parse::<i32>()
+                .ok()?;
+            (year, &tlv.value[4..])
+        }
+        _ => return None,
+    };
+    if rest.last() != Some(&b'Z')
+        || !tlv.value[..tlv.value.len() - 1]
+            .iter()
+            .all(u8::is_ascii_digit)
     {
-        std::fs::write(path, contents)
+        return None;
+    }
+    let number = |start: usize| {
+        std::str::from_utf8(&rest[start..start + 2])
+            .ok()?
+            .parse::<u8>()
+            .ok()
+    };
+    let date =
+        time::Date::from_calendar_date(year, time::Month::try_from(number(0)?).ok()?, number(2)?)
+            .ok()?;
+    let clock = time::Time::from_hms(number(4)?, number(6)?, number(8)?).ok()?;
+    Some(time::PrimitiveDateTime::new(date, clock).assume_utc())
+}
+
+#[cfg(feature = "server")]
+fn certificate_validity(der: &[u8]) -> Option<(time::OffsetDateTime, time::OffsetDateTime)> {
+    let cert = read_der_tlv(der)?;
+    let tbs = read_der_tlv(cert.value)?;
+    if cert.tag != 0x30 || tbs.tag != 0x30 {
+        return None;
+    }
+    let mut fields = tbs.value;
+    if fields.first() == Some(&0xA0) {
+        fields = read_der_tlv(fields)?.rest;
+    }
+    // serialNumber, signature, issuer, then Validity.
+    for _ in 0..3 {
+        fields = read_der_tlv(fields)?.rest;
+    }
+    let validity = read_der_tlv(fields)?;
+    if validity.tag != 0x30 {
+        return None;
+    }
+    let start = read_der_tlv(validity.value)?;
+    let end = read_der_tlv(start.rest)?;
+    Some((certificate_time(start)?, certificate_time(end)?))
+}
+
+#[cfg(feature = "server")]
+fn report_certificate_validity(der: &[u8], component: &str) {
+    let Some((not_before, not_after)) = certificate_validity(der) else {
+        tracing::warn!(component, "could not read TLS certificate validity dates");
+        return;
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let days_remaining = (not_after - now).whole_days();
+    if now < not_before || now > not_after || days_remaining <= 30 {
+        tracing::warn!(
+            component,
+            %not_before,
+            %not_after,
+            days_remaining,
+            "TLS certificate is not currently valid or expires within 30 days"
+        );
+    } else {
+        tracing::info!(component, %not_after, days_remaining, "TLS certificate validity");
     }
 }
 
@@ -632,6 +764,55 @@ mod tests {
         let (certs, key) = load_pem_pair(&cert_path, &key_path).unwrap();
         assert_eq!(certs.len(), 1);
         assert!(!key.secret_der().is_empty());
+    }
+
+    #[test]
+    fn incomplete_tls_pair_is_not_replaced() {
+        for name in ["cert.pem", "key.pem"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let existing = tmp.path().join(name);
+            std::fs::write(&existing, b"preserve me").unwrap();
+            let result = load_or_generate_server_tls(&TlsConfig::default(), tmp.path());
+            assert!(
+                matches!(result, Err(TransportError::Tls(message)) if message.contains("incomplete TLS pair"))
+            );
+            assert_eq!(std::fs::read(&existing).unwrap(), b"preserve me");
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn generated_tls_identity_is_preserved_and_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = load_or_generate_server_tls(&TlsConfig::default(), tmp.path()).unwrap();
+        let key = tmp.path().join("key.pem");
+        let original = std::fs::read(&key).unwrap();
+        let second = load_or_generate_server_tls(&TlsConfig::default(), tmp.path()).unwrap();
+        assert_eq!(first.spki_fingerprint, second.spki_fingerprint);
+        assert!(publish_new_tls_file(&key, b"do not replace").is_err());
+        assert_eq!(std::fs::read(&key).unwrap(), original);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn certificate_validity_dates_are_parsed() {
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let (start, end) = certificate_validity(generated.cert.der()).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        assert!(start < now && end > now);
+        assert!(certificate_validity(b"invalid DER").is_none());
+        let utc = read_der_tlv(b"\x17\x0d491231235959Z").unwrap();
+        assert_eq!(certificate_time(utc).unwrap().year(), 2049);
+        let generalized = read_der_tlv(b"\x18\x0f20500101000000Z").unwrap();
+        assert_eq!(certificate_time(generalized).unwrap().year(), 2050);
     }
 
     #[tokio::test]
