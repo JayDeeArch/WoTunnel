@@ -1,7 +1,7 @@
 use ipnet::IpNet;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -114,6 +114,14 @@ pub enum StoreError {
     Conflict(String),
     #[error("store worker closed")]
     Closed,
+    #[error("filesystem error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("database schema version {0} is newer than this PortLink build supports")]
+    UnsupportedSchema(i64),
 }
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -125,12 +133,8 @@ pub struct Store {
 
 impl Store {
     pub fn open(db_path: &Path) -> Result<Arc<Self>, StoreError> {
-        if let Some(parent) = db_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let mut conn = Connection::open(db_path)?;
+        let db_path = prepare_db_path(db_path)?;
+        let mut conn = Connection::open(&db_path)?;
         init_sqlite(&mut conn)?;
         Ok(Self::spawn_worker(conn))
     }
@@ -928,6 +932,74 @@ impl Store {
     }
 }
 
+/// Create private state by default, but do not silently chmod existing installations.
+fn prepare_db_path(db_path: &Path) -> Result<PathBuf, StoreError> {
+    let io_err = |path: &Path, source| StoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(parent).map_err(|e| io_err(parent, e))?;
+    let parent = parent.canonicalize().map_err(|e| io_err(parent, e))?;
+    let name = db_path.file_name().ok_or_else(|| {
+        io_err(
+            db_path,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected database file"),
+        )
+    })?;
+    let db_path = parent.join(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&db_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(io_err(&db_path, e)),
+    }
+    let metadata = std::fs::symlink_metadata(&db_path).map_err(|e| io_err(&db_path, e))?;
+    if !metadata.file_type().is_file() {
+        return Err(io_err(
+            &db_path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "database must be a regular file, not a symlink",
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            tracing::warn!(
+                "existing database is accessible to other users; restrict its permissions"
+            );
+        }
+        let dir = parent.metadata().map_err(|e| io_err(&parent, e))?;
+        if dir.permissions().mode() & 0o022 != 0 {
+            tracing::warn!(
+                "database directory is writable by other users; restrict its permissions"
+            );
+        }
+    }
+    Ok(db_path)
+}
+
+const LATEST_SCHEMA_VERSION: i64 = 2;
+
 fn init_sqlite(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -945,8 +1017,23 @@ fn init_sqlite(conn: &mut Connection) -> Result<(), StoreError> {
 }
 
 fn apply_migration(conn: &mut Connection, version: i64, sql: &str) -> Result<(), StoreError> {
-    conn.execute_batch(sql)?;
-    let applied: Option<i64> = conn
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at INTEGER NOT NULL
+        );",
+    )?;
+    let latest: Option<i64> =
+        tx.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })?;
+    if let Some(latest) = latest
+        && latest > LATEST_SCHEMA_VERSION
+    {
+        return Err(StoreError::UnsupportedSchema(latest));
+    }
+    let applied: Option<i64> = tx
         .query_row(
             "SELECT version FROM schema_migrations WHERE version = ?1",
             params![version],
@@ -954,11 +1041,13 @@ fn apply_migration(conn: &mut Connection, version: i64, sql: &str) -> Result<(),
         )
         .optional()?;
     if applied.is_none() {
-        conn.execute(
+        tx.execute_batch(sql)?;
+        tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![version, unix_timestamp_secs()],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -995,15 +1084,26 @@ fn map_client_row(r: &rusqlite::Row<'_>) -> Result<ClientRow, rusqlite::Error> {
     })
 }
 
+fn invalid_row_value(index: usize, message: &'static str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
+        )),
+    )
+}
+
 fn map_forward_row(r: &rusqlite::Row<'_>) -> Result<ForwardRow, rusqlite::Error> {
     let proto_s: String = r.get(3)?;
     let bind_s: String = r.get(4)?;
-    let public_port_i: i64 = r.get(5)?;
-    let target_port_i: i64 = r.get(7)?;
+    let public_port: u16 = r.get(5)?;
+    let target_port: u16 = r.get(7)?;
     let proxy_s: String = r.get(8)?;
     let cidrs_s: String = r.get(9)?;
-    let max_conns_i: i64 = r.get(10)?;
-    let udp_idle_i: i64 = r.get(11)?;
+    let max_conns: u32 = r.get(10)?;
+    let udp_idle_secs: u32 = r.get(11)?;
     let unbind_i: i32 = r.get(12)?;
     let enabled_i: i32 = r.get(13)?;
 
@@ -1011,17 +1111,19 @@ fn map_forward_row(r: &rusqlite::Row<'_>) -> Result<ForwardRow, rusqlite::Error>
         "tcp" => Proto::Tcp,
         "udp" => Proto::Udp,
         "both" => Proto::Both,
-        _ => Proto::Tcp,
+        _ => return Err(invalid_row_value(3, "invalid forwarding protocol")),
     };
     let bind_addr: IpAddr = bind_s
         .parse()
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        .map_err(|_| invalid_row_value(4, "invalid forwarding bind address"))?;
     let proxy_protocol = match proxy_s.as_str() {
+        "off" => ProxyProtocol::Off,
         "v1" => ProxyProtocol::V1,
         "v2" => ProxyProtocol::V2,
-        _ => ProxyProtocol::Off,
+        _ => return Err(invalid_row_value(8, "invalid proxy protocol")),
     };
-    let allow_cidrs: Vec<IpNet> = serde_json::from_str(&cidrs_s).unwrap_or_default();
+    let allow_cidrs: Vec<IpNet> = serde_json::from_str(&cidrs_s)
+        .map_err(|_| invalid_row_value(9, "invalid forwarding CIDR allowlist"))?;
 
     Ok(ForwardRow {
         id: r.get(0)?,
@@ -1029,13 +1131,13 @@ fn map_forward_row(r: &rusqlite::Row<'_>) -> Result<ForwardRow, rusqlite::Error>
         name: r.get(2)?,
         proto,
         bind_addr,
-        public_port: public_port_i as u16,
+        public_port,
         target_host: r.get(6)?,
-        target_port: target_port_i as u16,
+        target_port,
         proxy_protocol,
         allow_cidrs,
-        max_conns: max_conns_i as u32,
-        udp_idle_secs: udp_idle_i as u32,
+        max_conns,
+        udp_idle_secs,
         unbind_when_offline: unbind_i != 0,
         enabled: enabled_i != 0,
         created_at: r.get(14)?,
@@ -1043,12 +1145,13 @@ fn map_forward_row(r: &rusqlite::Row<'_>) -> Result<ForwardRow, rusqlite::Error>
 }
 
 fn map_https_route_row(r: &rusqlite::Row<'_>) -> Result<HttpsRouteRow, rusqlite::Error> {
-    let target_port_i: i64 = r.get(5)?;
+    let target_port: u16 = r.get(5)?;
     let cidrs_s: String = r.get(6)?;
     let preserve_i: i32 = r.get(7)?;
-    let max_conns_i: i64 = r.get(8)?;
+    let max_conns: u32 = r.get(8)?;
     let enabled_i: i32 = r.get(9)?;
-    let allow_cidrs: Vec<IpNet> = serde_json::from_str(&cidrs_s).unwrap_or_default();
+    let allow_cidrs: Vec<IpNet> = serde_json::from_str(&cidrs_s)
+        .map_err(|_| invalid_row_value(6, "invalid HTTPS CIDR allowlist"))?;
 
     Ok(HttpsRouteRow {
         id: r.get(0)?,
@@ -1056,10 +1159,10 @@ fn map_https_route_row(r: &rusqlite::Row<'_>) -> Result<HttpsRouteRow, rusqlite:
         name: r.get(2)?,
         hostname: r.get(3)?,
         target_host: r.get(4)?,
-        target_port: target_port_i as u16,
+        target_port,
         allow_cidrs,
         preserve_host: preserve_i != 0,
-        max_conns: max_conns_i as u32,
+        max_conns,
         enabled: enabled_i != 0,
         created_at: r.get(10)?,
     })
@@ -1092,6 +1195,139 @@ fn map_client_name_conflict(
 mod tests {
     use super::*;
     use crate::config::parse_client_token;
+
+    #[test]
+    fn migrations_skip_applied_sql_and_roll_back_on_error() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_migration(&mut conn, 1, "CREATE TABLE once_only (id INTEGER)").unwrap();
+        apply_migration(&mut conn, 1, "CREATE TABLE once_only (id INTEGER)").unwrap();
+        assert!(
+            apply_migration(
+                &mut conn,
+                2,
+                "CREATE TABLE partial_table (id INTEGER); INVALID SQL",
+            )
+            .is_err()
+        );
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'partial_table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        conn.execute(
+            "INSERT INTO schema_migrations VALUES (?1, 0)",
+            [LATEST_SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+        assert!(matches!(
+            apply_migration(&mut conn, 1, "SELECT 1"),
+            Err(StoreError::UnsupportedSchema(_))
+        ));
+    }
+
+    #[test]
+    fn database_path_creation_reports_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("not_a_directory");
+        std::fs::write(&file, "").unwrap();
+        assert!(matches!(
+            Store::open(&file.join("db.sqlite")),
+            Err(StoreError::Io { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_database_is_private_and_symlinks_are_rejected() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("private");
+        let path = dir.join("db.sqlite");
+        let store = Store::open(&path).unwrap();
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let link = temp.path().join("symlink");
+        symlink(&path, &link).unwrap();
+        assert!(matches!(Store::open(&link), Err(StoreError::Io { .. })));
+        drop(store);
+    }
+
+    #[tokio::test]
+    async fn malformed_saved_rules_are_rejected_and_cached_rules_retained() {
+        use crate::server::control::SessionRegistry;
+        use crate::server::stats::ServerStats;
+        use crate::server::{build_rules_by_client, sync_all_client_rules};
+
+        let store = Store::open_in_memory().unwrap();
+        let (client, _) = store
+            .create_client("client".into(), "admin".into())
+            .await
+            .unwrap();
+        let original = ForwardRow {
+            id: "test_rule".into(),
+            client_id: client.id.clone(),
+            name: "test".into(),
+            proto: Proto::Tcp,
+            bind_addr: "127.0.0.1".parse().unwrap(),
+            public_port: 8080,
+            target_host: "127.0.0.1".into(),
+            target_port: 80,
+            proxy_protocol: ProxyProtocol::Off,
+            allow_cidrs: vec!["127.0.0.0/8".parse().unwrap()],
+            max_conns: 1024,
+            udp_idle_secs: 60,
+            unbind_when_offline: false,
+            enabled: true,
+            created_at: unix_timestamp_secs(),
+        };
+        store
+            .insert_forward(original, "admin".into())
+            .await
+            .unwrap();
+        let rows = store.list_forwards().await.unwrap();
+        let registry = SessionRegistry::with_records(
+            vec![],
+            build_rules_by_client(&rows, &[]).into_iter().collect(),
+            Arc::new(ServerStats::default()),
+            1,
+            1,
+            None,
+        );
+        for query in [
+            "UPDATE forwards SET allow_cidrs = 'broken'",
+            "UPDATE forwards SET allow_cidrs = '[]', bind_addr = 'broken'",
+            "UPDATE forwards SET bind_addr = '127.0.0.1', proto = 'broken'",
+            "UPDATE forwards SET proto = 'tcp', proxy_protocol = 'broken'",
+        ] {
+            store
+                .exec(move |conn| {
+                    conn.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+                    conn.execute(query, [])?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(store.list_forwards().await.is_err());
+            sync_all_client_rules(&registry, &store).await;
+            assert_eq!(registry.rules_by_client.get(&client.id).unwrap().len(), 1);
+        }
+        store
+            .exec(|conn| {
+                conn.execute("DELETE FROM forwards", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        sync_all_client_rules(&registry, &store).await;
+        assert!(registry.rules_by_client.get(&client.id).unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn sqlite_store_client_forward_and_audit_lifecycle() {

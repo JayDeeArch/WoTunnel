@@ -75,8 +75,20 @@ pub fn build_rules_by_client(
 }
 
 pub async fn sync_all_client_rules(registry: &SessionRegistry, store: &Store) {
-    let forwards = store.list_forwards().await.unwrap_or_default();
-    let https_routes = store.list_https_routes().await.unwrap_or_default();
+    let forwards = match store.list_forwards().await {
+        Ok(rows) => rows,
+        Err(err) => {
+            error!(%err, "could not load forwarding rules; retaining active rules");
+            return;
+        }
+    };
+    let https_routes = match store.list_https_routes().await {
+        Ok(rows) => rows,
+        Err(err) => {
+            error!(%err, "could not load HTTPS routes; retaining active rules");
+            return;
+        }
+    };
     let grouped = build_rules_by_client(&forwards, &https_routes);
 
     let existing_keys: Vec<String> = registry

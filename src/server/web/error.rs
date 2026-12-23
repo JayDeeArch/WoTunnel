@@ -89,6 +89,7 @@ impl From<StoreError> for WebError {
         match err {
             StoreError::NotFound(msg) => Self::not_found(msg),
             StoreError::Conflict(msg) => Self::conflict(msg),
+            StoreError::Io { .. } => Self::internal("storage filesystem operation failed"),
             other => Self::internal(other.to_string()),
         }
     }
@@ -119,6 +120,13 @@ mod tests {
             WebError::from(StoreError::Conflict("dup".into())).status,
             StatusCode::CONFLICT
         );
+        let io = StoreError::Io {
+            path: "/private/database".into(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        let response = WebError::from(io);
+        assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!response.message.contains("/private/database"));
         assert_eq!(
             WebError::from(ManageError::Policy("denied".into())).status,
             StatusCode::BAD_REQUEST
