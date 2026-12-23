@@ -43,8 +43,10 @@ macro_rules! difference {
 pub fn preview(cfg: &ServerConfig) -> Result<Vec<PreviewItem>> {
     cfg.validate()
         .map_err(|_| anyhow::anyhow!("configuration validation failed"))?;
-    if std::fs::symlink_metadata(cfg.server.data_dir.join(".portlink-incomplete")).is_ok() {
-        bail!("incomplete backup or restore; do not use this directory");
+    match std::fs::symlink_metadata(cfg.server.data_dir.join(".portlink-incomplete")) {
+        Ok(_) => bail!("incomplete backup or restore; do not use this directory"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
     let snapshot = Store::config_snapshot(&cfg.server.data_dir.join("portlink.db"))
         .map_err(|_| anyhow::anyhow!("could not read current database schema and rules"))?;
