@@ -454,12 +454,9 @@ fn certificate_time(tlv: DerTlv<'_>) -> Option<time::OffsetDateTime> {
             .parse::<u8>()
             .ok()
     };
-    let date = time::Date::from_calendar_date(
-        year,
-        time::Month::try_from(number(0)?).ok()?,
-        number(2)?,
-    )
-    .ok()?;
+    let date =
+        time::Date::from_calendar_date(year, time::Month::try_from(number(0)?).ok()?, number(2)?)
+            .ok()?;
     let clock = time::Time::from_hms(number(4)?, number(6)?, number(8)?).ok()?;
     Some(time::PrimitiveDateTime::new(date, clock).assume_utc())
 }
