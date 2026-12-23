@@ -984,11 +984,15 @@ fn prepare_db_path(db_path: &Path) -> Result<PathBuf, StoreError> {
     {
         use std::os::unix::fs::PermissionsExt;
         if metadata.permissions().mode() & 0o077 != 0 {
-            tracing::warn!("existing database is accessible to other users; restrict its permissions");
+            tracing::warn!(
+                "existing database is accessible to other users; restrict its permissions"
+            );
         }
         let dir = parent.metadata().map_err(|e| io_err(&parent, e))?;
         if dir.permissions().mode() & 0o022 != 0 {
-            tracing::warn!("database directory is writable by other users; restrict its permissions");
+            tracing::warn!(
+                "database directory is writable by other users; restrict its permissions"
+            );
         }
     }
     Ok(db_path)
@@ -1084,7 +1088,10 @@ fn invalid_row_value(index: usize, message: &'static str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
         index,
         rusqlite::types::Type::Text,
-        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, message)),
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
+        )),
     )
 }
 
@@ -1254,9 +1261,9 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_saved_rules_are_rejected_and_cached_rules_retained() {
-        use crate::server::{build_rules_by_client, sync_all_client_rules};
         use crate::server::control::SessionRegistry;
         use crate::server::stats::ServerStats;
+        use crate::server::{build_rules_by_client, sync_all_client_rules};
 
         let store = Store::open_in_memory().unwrap();
         let (client, _) = store
@@ -1280,7 +1287,10 @@ mod tests {
             enabled: true,
             created_at: unix_timestamp_secs(),
         };
-        store.insert_forward(original, "admin".into()).await.unwrap();
+        store
+            .insert_forward(original, "admin".into())
+            .await
+            .unwrap();
         let rows = store.list_forwards().await.unwrap();
         let registry = SessionRegistry::with_records(
             vec![],
