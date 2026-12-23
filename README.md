@@ -211,6 +211,22 @@ Ready-to-use deployment templates are provided in `deploy/`:
 
 Unauthenticated health endpoints are available at `/healthz` and `/readyz`; Prometheus metrics are at `/metrics`.
 
+## Audit history
+
+The Audit Log page supports server-side search, older-page navigation and
+JSON export of the selected page. The authenticated API retains the legacy
+`GET /api/v1/audit` response; use `GET /api/v1/audit/page` or
+`GET /api/v1/audit/export` with optional `search`, `before` and `limit`
+(default 100, maximum 200). Pass the response's `next_before` as the next
+request's `before` until it is null, including when a sparse search returns
+no matches in a scanned page. Exports contain sensitive audit details.
+
+Retention is opt-in. An authenticated administrator can POST
+`{"keep_days":90,"confirm":true}` to `/api/v1/audit/prune` with the normal
+CSRF header. Each call deletes at most 1,000 records older than the cutoff
+and records the deletion in the audit history. Export important history
+before pruning; repeat only if additional pruning is desired.
+
 ## Repository layout
 
 - `src/common/`, `src/proto/`, `src/transport/` — shared networking utilities, wire protocol, and TLS 1.3 + yamux transport
