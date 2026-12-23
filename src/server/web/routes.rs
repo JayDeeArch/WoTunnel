@@ -1,4 +1,4 @@
-use axum::Router;
+use axum::{Extension, Router};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, Uri, header};
 use axum::middleware::{self, Next};
@@ -10,11 +10,12 @@ use crate::server::web::error::WebError;
 use crate::server::web::{AppState, api, assets, metrics, pages};
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let snapshots = api::spawn_dashboard_snapshots(state.clone());
     Router::new()
         .merge(ops_router())
         .merge(assets_router())
         .merge(pages_router())
-        .nest("/api/v1", api_router())
+        .nest("/api/v1", api_router().layer(Extension(snapshots)))
         .fallback(fallback_handler)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(
