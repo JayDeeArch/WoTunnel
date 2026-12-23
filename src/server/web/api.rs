@@ -1,4 +1,4 @@
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -20,6 +20,7 @@ use crate::proto::{Proto, ProxyProtocol, proposition_key};
 use crate::server::control::{ClientAuthRecord, ServerEvent};
 use crate::server::forward::ForwardInput;
 use crate::server::https_proxy::HttpsRouteInput;
+use crate::server::store::AuditQuery;
 use crate::server::web::AppState;
 use crate::server::web::auth::{
     AuthSession, CsrfSession, SessionStore, authenticate_api, build_session_cookie,
@@ -846,6 +847,48 @@ pub async fn api_audit(
 ) -> Result<Response, WebError> {
     let rows = st.store.list_audit(200).await?;
     Ok(Json(rows).into_response())
+}
+
+pub async fn api_audit_page(
+    State(st): State<Arc<AppState>>,
+    AuthSession(_session): AuthSession,
+    Query(query): Query<AuditQuery>,
+) -> Result<Response, WebError> {
+    Ok(Json(st.store.audit_page(query).await?).into_response())
+}
+
+pub async fn api_audit_export(
+    State(st): State<Arc<AppState>>,
+    AuthSession(_session): AuthSession,
+    Query(query): Query<AuditQuery>,
+) -> Result<Response, WebError> {
+    let mut response = Json(st.store.audit_page(query).await?).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=portlink-audit.json"),
+    );
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+pub struct AuditPruneReq {
+    keep_days: u32,
+    confirm: bool,
+}
+
+pub async fn api_audit_prune(
+    State(st): State<Arc<AppState>>,
+    CsrfSession(session): CsrfSession,
+    Json(req): Json<AuditPruneReq>,
+) -> Result<Response, WebError> {
+    if !req.confirm {
+        return Err(WebError::bad_request("explicit confirmation required"));
+    }
+    let deleted = st
+        .store
+        .prune_audit(req.keep_days, session.username)
+        .await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })).into_response())
 }
 
 pub async fn api_get_settings(

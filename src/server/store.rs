@@ -104,6 +104,19 @@ pub struct AuditRow {
     pub detail_json: String,
 }
 
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct AuditQuery {
+    pub before: Option<i64>,
+    pub search: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct AuditPage {
+    pub entries: Vec<AuditRow>,
+    pub next_before: Option<i64>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("database error: {0}")]
@@ -884,6 +897,102 @@ impl Store {
         .await
     }
 
+    /// Scan at most 5,000 audit rows per request, returning at most 200.
+    /// A sparse search can return an empty page with a continuation cursor.
+    pub async fn audit_page(&self, query: AuditQuery) -> Result<AuditPage, StoreError> {
+        let limit = query.limit.unwrap_or(100).clamp(1, 200);
+        let search = query.search.unwrap_or_default().trim().to_owned();
+        if search.len() > 256 || query.before.is_some_and(|id| id <= 0) {
+            return Err(StoreError::Conflict(
+                "invalid audit search or cursor".into(),
+            ));
+        }
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let before = query.before;
+            let (count, floor): (i64, Option<i64>) = tx.query_row(
+                "SELECT COUNT(*), MIN(id) FROM (
+                    SELECT id FROM audit_log
+                    WHERE id <= COALESCE(?1 - 1, 9223372036854775807)
+                    ORDER BY id DESC LIMIT 5000
+                 )",
+                [before],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let Some(floor) = floor else {
+                return Ok(AuditPage {
+                    entries: vec![],
+                    next_before: None,
+                });
+            };
+            let mut stmt = tx.prepare(
+                "SELECT id, ts, actor, action, target_id, detail_json
+                 FROM audit_log
+                 WHERE id >= ?1 AND id <= COALESCE(?2 - 1, 9223372036854775807)
+                 AND (?3 = '' OR instr(lower(actor), lower(?3)) > 0
+                      OR instr(lower(action), lower(?3)) > 0
+                      OR instr(lower(COALESCE(target_id, '')), lower(?3)) > 0
+                      OR instr(lower(detail_json), lower(?3)) > 0)
+                 ORDER BY id DESC LIMIT ?4",
+            )?;
+            let mut entries = stmt
+                .query_map(params![floor, before, search, (limit + 1) as i64], |r| {
+                    Ok(AuditRow {
+                        id: r.get(0)?,
+                        ts: r.get(1)?,
+                        actor: r.get(2)?,
+                        action: r.get(3)?,
+                        target_id: r.get(4)?,
+                        detail_json: r.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let next_before = if entries.len() > limit {
+                entries.truncate(limit);
+                entries.last().map(|row| row.id)
+            } else if count == 5000 {
+                Some(floor)
+            } else {
+                None
+            };
+            Ok(AuditPage {
+                entries,
+                next_before,
+            })
+        })
+        .await
+    }
+
+    /// Explicit operator retention, limited to 1,000 old rows per invocation.
+    /// Record the prune in the same transaction so the action remains auditable.
+    pub async fn prune_audit(&self, keep_days: u32, actor: String) -> Result<usize, StoreError> {
+        if !(1..=36500).contains(&keep_days) {
+            return Err(StoreError::Conflict("keep_days must be 1..=36500".into()));
+        }
+        self.exec(move |conn| {
+            let tx = conn.transaction()?;
+            let cutoff = unix_timestamp_secs() - i64::from(keep_days) * 86400;
+            let deleted = tx.execute(
+                "DELETE FROM audit_log WHERE id IN (
+                    SELECT id FROM audit_log WHERE ts < ?1 ORDER BY ts, id LIMIT 1000
+                )",
+                [cutoff],
+            )?;
+            if deleted > 0 {
+                append_audit_tx(
+                    &tx,
+                    &actor,
+                    "audit.prune",
+                    None,
+                    &serde_json::json!({ "deleted": deleted, "cutoff": cutoff }).to_string(),
+                )?;
+            }
+            tx.commit()?;
+            Ok(deleted)
+        })
+        .await
+    }
+
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
         let key = key.to_owned();
         self.exec(move |conn| {
@@ -1354,6 +1463,73 @@ mod tests {
             .unwrap();
         sync_all_client_rules(&registry, &store).await;
         assert!(registry.rules_by_client.get(&client.id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_cursor_bounds_search_and_prune_records_action() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .exec(|conn| {
+                let tx = conn.transaction()?;
+                for id in 1..=5010 {
+                    let actor = if id == 1 { "match%" } else { "other" };
+                    tx.execute(
+                        "INSERT INTO audit_log (ts, actor, action, detail_json)
+                         VALUES (0, ?1, 'fixture', '{}')",
+                        [actor],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let first = store
+            .audit_page(AuditQuery {
+                search: Some("match%".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(first.entries.is_empty());
+        assert_eq!(first.next_before, Some(11));
+        let next = store
+            .audit_page(AuditQuery {
+                search: Some("match%".into()),
+                before: first.next_before,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(next.entries[0].id, 1);
+        assert!(next.next_before.is_none());
+        let latest = store
+            .audit_page(AuditQuery {
+                limit: Some(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(latest.entries.len(), 2);
+        let cursor = latest.next_before.unwrap();
+        store
+            .create_client("new client".into(), "admin".into())
+            .await
+            .unwrap();
+        let page = store
+            .audit_page(AuditQuery {
+                before: Some(cursor),
+                limit: Some(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(page.entries.iter().all(|row| row.id < cursor));
+        assert_eq!(store.prune_audit(90, "admin".into()).await.unwrap(), 1000);
+        let rows = store.list_audit(1).await.unwrap();
+        assert_eq!(rows[0].action, "audit.prune");
+        assert_eq!(rows[0].actor, "admin");
     }
 
     #[tokio::test]

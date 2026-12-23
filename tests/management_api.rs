@@ -356,6 +356,61 @@ async fn web_auth_live_rule_lifecycle_and_token_rotation() {
     assert!(audit.body.contains("forward.create"));
     assert!(audit.body.contains("client.rotate_token"));
 
+    let page = http_req(
+        server.web_addr,
+        "GET",
+        "/api/v1/audit/page?search=client&limit=1",
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(page.status, 200);
+    let parsed: serde_json::Value = serde_json::from_str(&page.body).unwrap();
+    assert_eq!(parsed["entries"].as_array().unwrap().len(), 1);
+    assert!(parsed["next_before"].is_number());
+    let export = http_req(
+        server.web_addr,
+        "GET",
+        "/api/v1/audit/export?search=client",
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(export.status, 200);
+    assert!(export.headers["content-disposition"].contains("attachment"));
+    let unauth_export = http_req(
+        server.web_addr,
+        "GET",
+        "/api/v1/audit/export",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(unauth_export.status, 401);
+    let prune = http_req(
+        server.web_addr,
+        "POST",
+        "/api/v1/audit/prune",
+        Some(&cookie),
+        None,
+        Some(r#"{"keep_days":90,"confirm":true}"#),
+    )
+    .await;
+    assert_eq!(prune.status, 403);
+    let prune = http_req(
+        server.web_addr,
+        "POST",
+        "/api/v1/audit/prune",
+        Some(&cookie),
+        Some(&csrf),
+        Some(r#"{"keep_days":90,"confirm":false}"#),
+    )
+    .await;
+    assert_eq!(prune.status, 400);
+
     client_sd.cancel();
     let _ = client_task.await;
     server.shutdown_and_wait(Duration::from_secs(2)).await;

@@ -2539,45 +2539,43 @@
   }
 
   // --------------------------------------------------------------------------
-  // Audit Log Page (Pill Filters + JSON Export)
+  // Audit Log Page (server-side search, page-local categories, explicit retention)
   // --------------------------------------------------------------------------
-  const auditSearch = document.getElementById('audit-search');
-  const exportAuditBtn = document.getElementById('export-audit-btn');
-  let auditCategory = 'all';
-
-  function filterAudit() {
-    const q = (auditSearch ? auditSearch.value : '').trim().toLowerCase();
-    document.querySelectorAll('#audit-table tbody tr[data-search]').forEach((row) => {
-      const matchQ = !q || (row.getAttribute('data-search') || '').toLowerCase().includes(q);
-      const matchCat = auditCategory === 'all' || row.getAttribute('data-category') === auditCategory;
-      row.classList.toggle('is-hidden', !(matchQ && matchCat));
-    });
-  }
-
-  if (auditSearch) {
-    auditSearch.addEventListener('input', filterAudit);
+  const auditTable = document.getElementById('audit-table');
+  if (auditTable) {
     document.addEventListener('click', (e) => {
       const catBtn = e.target.closest('[data-audit-cat]');
       if (!catBtn) return;
-      auditCategory = catBtn.getAttribute('data-audit-cat') || 'all';
+      const category = catBtn.getAttribute('data-audit-cat') || 'all';
       document.querySelectorAll('[data-audit-cat]').forEach((b) =>
         b.classList.toggle('active', b === catBtn)
       );
-      filterAudit();
+      auditTable.querySelectorAll('tbody tr[data-category]').forEach((row) => {
+        row.classList.toggle('is-hidden', category !== 'all' && row.getAttribute('data-category') !== category);
+      });
     });
   }
 
-  if (exportAuditBtn) {
-    exportAuditBtn.addEventListener('click', () => {
-      const rows = Array.from(document.querySelectorAll('#audit-table tbody tr:not(.is-hidden)')).map((r) => ({
-        ts: Number(r.getAttribute('data-ts')) || 0,
-        actor: r.getAttribute('data-actor') || '',
-        action: r.getAttribute('data-action') || '',
-        target_id: r.getAttribute('data-target') || null,
-        detail: r.getAttribute('data-detail') || '',
-      }));
-      downloadTextFile('portlink-audit.json', JSON.stringify(rows, null, 2), 'application/json');
-      showToast(`Exported ${rows.length} audit entries`, 'ok');
+  const auditPrune = document.getElementById('audit-prune-form');
+  if (auditPrune) {
+    auditPrune.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const keepDays = Number(document.getElementById('audit-keep-days').value);
+      if (!Number.isInteger(keepDays) || keepDays < 1 || keepDays > 36500) return;
+      const confirmed = await confirmAction({
+        title: 'Prune audit history',
+        message: `Permanently delete up to 1,000 audit entries older than ${keepDays} days? Export important entries first.`,
+        confirmLabel: 'Prune old entries',
+        danger: true,
+      });
+      if (!confirmed) return;
+      try {
+        const result = await api('/api/v1/audit/prune', 'POST', { keep_days: keepDays, confirm: true });
+        showToast(`Pruned ${result.deleted} audit entries`, 'ok');
+        window.setTimeout(() => { location.href = '/audit'; }, 800);
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
     });
   }
 
