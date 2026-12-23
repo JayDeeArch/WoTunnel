@@ -22,8 +22,8 @@ use crate::server::forward::ForwardInput;
 use crate::server::https_proxy::HttpsRouteInput;
 use crate::server::web::AppState;
 use crate::server::web::auth::{
-    AuthSession, CsrfSession, SessionStore, authenticate_api, build_session_cookie, extract_client_ip,
-    hash_password, verify_password,
+    AuthSession, CsrfSession, SessionStore, authenticate_api, build_session_cookie,
+    extract_client_ip, hash_password, verify_password,
 };
 use crate::server::web::error::WebError;
 use crate::server::web::views::{
@@ -1060,7 +1060,9 @@ mod pl6b_stream_tests {
         let stream = BroadcastStream::new(receiver)
             .map(|msg| Ok::<Event, Infallible>(encode_registry_event(msg)));
         let response = Sse::new(stream).into_response();
-        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
         let body = String::from_utf8_lossy(&bytes);
         assert!(body.starts_with("event: resync\ndata: {}\n\n"), "{body}");
         assert!(body.contains("event: event"));
