@@ -1,9 +1,9 @@
 use dashmap::DashMap;
 use futures_util::FutureExt;
-use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use ipnet::IpNet;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -512,7 +512,10 @@ impl ForwardManager {
 
     /// Disabled rules and client sessions being offline are not listener failures.
     pub fn listeners_healthy(&self) -> bool {
-        !self.runtime_states.iter().any(|entry| matches!(entry.value(), RuleRuntimeState::BindError(_)))
+        !self
+            .runtime_states
+            .iter()
+            .any(|entry| matches!(entry.value(), RuleRuntimeState::BindError(_)))
             && !self.forwards.iter().any(|entry| {
                 !entry.cancel.is_cancelled() && entry.tasks.iter().any(JoinHandle::is_finished)
             })
@@ -523,7 +526,11 @@ impl ForwardManager {
     }
 
     pub(crate) fn stop_all_and_take_tasks(&self) -> Vec<JoinHandle<()>> {
-        let ids: Vec<_> = self.forwards.iter().map(|entry| entry.key().clone()).collect();
+        let ids: Vec<_> = self
+            .forwards
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
         let mut tasks = Vec::new();
         for id in ids {
             if let Some((_, entry)) = self.forwards.remove(&id) {
@@ -657,7 +664,12 @@ impl ForwardManager {
                 sem,
                 cancel: cancel.clone(),
             };
-            tasks.push(spawn_listener(&spec.id, "TCP", cancel.clone(), run_tcp_accept_loop(listener, ctx)));
+            tasks.push(spawn_listener(
+                &spec.id,
+                "TCP",
+                cancel.clone(),
+                run_tcp_accept_loop(listener, ctx),
+            ));
         }
 
         if let Some(udp_sock) = sockets.udp {
@@ -679,7 +691,12 @@ impl ForwardManager {
                 stats: rule_stats,
                 cancel: cancel.clone(),
             };
-            tasks.push(spawn_listener(&spec.id, "UDP", cancel.clone(), run_udp_accept_loop(udp_sock, ctx)));
+            tasks.push(spawn_listener(
+                &spec.id,
+                "UDP",
+                cancel.clone(),
+                run_udp_accept_loop(udp_sock, ctx),
+            ));
         }
 
         self.runtime_states
@@ -915,17 +932,27 @@ mod health_tests {
         let bound = ForwardManager::bind_sockets(&spec).await.unwrap();
         manager.spawn_bound(spec, bound, &shutdown);
         assert!(manager.listeners_healthy());
-        assert_eq!(manager.runtime_state("health-test"), RuleRuntimeState::Active);
+        assert_eq!(
+            manager.runtime_state("health-test"),
+            RuleRuntimeState::Active
+        );
 
         manager.forwards.get("health-test").unwrap().tasks[0].abort();
         tokio::time::timeout(Duration::from_secs(1), async {
             while manager.listeners_healthy() {
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
-        assert!(matches!(manager.runtime_state("health-test"), RuleRuntimeState::BindError(_)));
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            manager.runtime_state("health-test"),
+            RuleRuntimeState::BindError(_)
+        ));
         manager.stop_single("health-test");
-        manager.runtime_states.insert("health-test".into(), RuleRuntimeState::Disabled);
+        manager
+            .runtime_states
+            .insert("health-test".into(), RuleRuntimeState::Disabled);
         assert!(manager.listeners_healthy());
     }
 }
