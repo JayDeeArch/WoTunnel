@@ -1464,6 +1464,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audit_cursor_bounds_search_and_prune_records_action() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .exec(|conn| {
+                let tx = conn.transaction()?;
+                for id in 1..=5010 {
+                    let actor = if id == 1 { "match%" } else { "other" };
+                    tx.execute(
+                        "INSERT INTO audit_log (ts, actor, action, detail_json)
+                         VALUES (0, ?1, 'fixture', '{}')",
+                        [actor],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let first = store
+            .audit_page(AuditQuery {
+                search: Some("match%".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(first.entries.is_empty());
+        assert_eq!(first.next_before, Some(11));
+        let next = store
+            .audit_page(AuditQuery {
+                search: Some("match%".into()),
+                before: first.next_before,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(next.entries[0].id, 1);
+        assert!(next.next_before.is_none());
+        let latest = store
+            .audit_page(AuditQuery {
+                limit: Some(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(latest.entries.len(), 2);
+        let cursor = latest.next_before.unwrap();
+        store
+            .create_client("new client".into(), "admin".into())
+            .await
+            .unwrap();
+        let page = store
+            .audit_page(AuditQuery {
+                before: Some(cursor),
+                limit: Some(2),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(page.entries.iter().all(|row| row.id < cursor));
+        assert_eq!(store.prune_audit(90, "admin".into()).await.unwrap(), 1000);
+        let rows = store.list_audit(1).await.unwrap();
+        assert_eq!(rows[0].action, "audit.prune");
+        assert_eq!(rows[0].actor, "admin");
+    }
+
+    #[tokio::test]
     async fn sqlite_store_client_forward_and_audit_lifecycle() {
         let store = Store::open_in_memory().unwrap();
         let (c, raw_tok) = store
