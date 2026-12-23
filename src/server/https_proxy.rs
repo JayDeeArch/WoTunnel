@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
@@ -331,8 +332,14 @@ pub async fn run_https_accept_loop(
         info!(%local, "HTTPS reverse proxy listening");
     }
 
+    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(err) = result {
+                    error!(%err, "HTTPS connection task failed");
+                }
+            }
             _ = shutdown.cancelled() => {
                 debug!("HTTPS reverse proxy accept loop cancelled");
                 break;
@@ -352,10 +359,16 @@ pub async fn run_https_accept_loop(
                 let acceptor = acceptor.clone();
                 let mgr = manager.clone();
                 let cancel = shutdown.child_token();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     handle_https_connection(tcp, peer, local, acceptor, mgr, cancel).await;
                 });
             }
+        }
+    }
+    drop(listener);
+    while let Some(result) = connections.join_next().await {
+        if let Err(err) = result {
+            error!(%err, "HTTPS connection task failed during shutdown");
         }
     }
 }
@@ -570,8 +583,14 @@ pub async fn run_http_redirect_loop(
         info!(%local, https_port, "HTTP -> HTTPS redirect listener active");
     }
 
+    let mut connections = JoinSet::new();
     loop {
         tokio::select! {
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(err) = result {
+                    error!(%err, "HTTP redirect connection task failed");
+                }
+            }
             _ = shutdown.cancelled() => {
                 debug!("HTTP redirect listener cancelled");
                 break;
@@ -586,10 +605,20 @@ pub async fn run_http_redirect_loop(
                     }
                 };
                 configure_tcp_nodelay(&tcp);
-                tokio::spawn(async move {
-                    handle_http_redirect(tcp, https_port).await;
+                let cancel = shutdown.clone();
+                connections.spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        _ = handle_http_redirect(tcp, https_port) => {}
+                    }
                 });
             }
+        }
+    }
+    drop(listener);
+    while let Some(result) = connections.join_next().await {
+        if let Err(err) = result {
+            error!(%err, "HTTP redirect connection task failed during shutdown");
         }
     }
 }
