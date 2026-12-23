@@ -885,3 +885,47 @@ async fn handle_visitor_tcp(ctx: VisitorTcpCtx) {
         }
     }
 }
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn forward_listener_health_tracks_liveness_not_client_online_status() {
+        let stats = Arc::new(ServerStats::default());
+        let registry = SessionRegistry::new(&[], Vec::new(), stats.clone(), 16, 16);
+        let manager = ForwardManager::new(registry, stats, 16, 16);
+        let shutdown = CancellationToken::new();
+        let spec = ForwardSpec {
+            id: "health-test".into(),
+            client_id: "offline".into(),
+            name: "test".into(),
+            proto: Proto::Tcp,
+            bind_addr: "127.0.0.1".parse().unwrap(),
+            public_port: 0,
+            target_host: "127.0.0.1".into(),
+            target_port: 1,
+            proxy_protocol: ProxyProtocol::Off,
+            allow_cidrs: Vec::new(),
+            max_conns: 16,
+            udp_idle_secs: 30,
+            unbind_when_offline: false,
+            enabled: true,
+        };
+        let bound = ForwardManager::bind_sockets(&spec).await.unwrap();
+        manager.spawn_bound(spec, bound, &shutdown);
+        assert!(manager.listeners_healthy());
+        assert_eq!(manager.runtime_state("health-test"), RuleRuntimeState::Active);
+
+        manager.forwards.get("health-test").unwrap().tasks[0].abort();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while manager.listeners_healthy() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert!(matches!(manager.runtime_state("health-test"), RuleRuntimeState::BindError(_)));
+        manager.stop_single("health-test");
+        manager.runtime_states.insert("health-test".into(), RuleRuntimeState::Disabled);
+        assert!(manager.listeners_healthy());
+    }
+}
