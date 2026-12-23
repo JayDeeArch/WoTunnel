@@ -82,9 +82,17 @@ fn preview_config_reports_drift_without_mutation_or_secrets() {
     let rows = run(&config);
     let find = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
     assert_eq!(find("testclient")["disposition"], "startup_updates");
-    assert!(find("testclient")["differing_fields"].to_string().contains("token"));
+    assert!(
+        find("testclient")["differing_fields"]
+            .to_string()
+            .contains("token")
+    );
     assert_eq!(find("rule")["disposition"], "database_rule_preserved");
-    assert!(find("rule")["differing_fields"].to_string().contains("target_port"));
+    assert!(
+        find("rule")["differing_fields"]
+            .to_string()
+            .contains("target_port")
+    );
     assert_eq!(find("db-only")["disposition"], "database_only_preserved");
     assert_eq!(find("route")["disposition"], "startup_inserts");
     assert!(!serde_json::to_string(&rows).unwrap().contains(&token));
@@ -101,6 +109,9 @@ fn preview_missing_db_does_not_create_state() {
     write_config(&config, &data, &token);
     let rows = run(&config);
     assert_eq!(rows.len(), 3);
-    assert!(rows.iter().all(|row| row["disposition"] == "startup_inserts"));
+    assert!(
+        rows.iter()
+            .all(|row| row["disposition"] == "startup_inserts")
+    );
     assert!(!data.exists());
 }
