@@ -998,7 +998,7 @@ fn prepare_db_path(db_path: &Path) -> Result<PathBuf, StoreError> {
     Ok(db_path)
 }
 
-const LATEST_SCHEMA_VERSION: i64 = 2;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 2;
 
 fn init_sqlite(conn: &mut Connection) -> Result<(), StoreError> {
     conn.execute_batch(
