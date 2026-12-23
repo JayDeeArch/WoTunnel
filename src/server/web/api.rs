@@ -938,7 +938,9 @@ pub async fn api_events(
     });
 
     let tick_stream = WatchStream::new(snapshots.subscribe()).filter_map(|json| {
-        json.map(|json| Ok::<Event, Infallible>(Event::default().event("stats").data(json.as_ref())))
+        json.map(|json| {
+            Ok::<Event, Infallible>(Event::default().event("stats").data(json.as_ref()))
+        })
     });
 
     let merged = tokio_stream::StreamExt::merge(event_stream, tick_stream);
