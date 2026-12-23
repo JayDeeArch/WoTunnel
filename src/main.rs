@@ -364,7 +364,11 @@ fn run_server(
             println!("Initial admin login:    username=admin  password={pw}");
         }
         shutdown.cancelled().await;
+        let critical_failure = server.critical_failure();
         server.shutdown_and_wait(grace).await;
+        if critical_failure {
+            anyhow::bail!("server stopped after a critical listener failure");
+        }
         Ok(())
     })
 }
