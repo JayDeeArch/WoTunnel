@@ -883,7 +883,10 @@ pub async fn api_audit_prune(
     if !req.confirm {
         return Err(WebError::bad_request("explicit confirmation required"));
     }
-    let deleted = st.store.prune_audit(req.keep_days, session.username).await?;
+    let deleted = st
+        .store
+        .prune_audit(req.keep_days, session.username)
+        .await?;
     Ok(Json(serde_json::json!({ "deleted": deleted })).into_response())
 }
 
