@@ -108,4 +108,15 @@
     {% endif %}
   </div>
 </section>
+<section class="glass-panel">
+  <div class="card-head">
+    <h2 class="card-title">Retention</h2>
+  </div>
+  <form id="audit-prune-form">
+    <label for="audit-keep-days">Keep the last days</label>
+    <input id="audit-keep-days" type="number" min="1" max="36500" value="90" required>
+    <button class="secondary sm" type="submit">Prune old entries...</button>
+    <p class="muted small">Deletes at most 1,000 old entries per confirmed operation. Export important history first.</p>
+  </form>
+</section>
 {% endblock %}
