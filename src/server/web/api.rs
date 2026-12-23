@@ -12,17 +12,18 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 
 use crate::config::PortPolicy;
 use crate::proto::{Proto, ProxyProtocol, proposition_key};
-use crate::server::control::ClientAuthRecord;
+use crate::server::control::{ClientAuthRecord, ServerEvent};
 use crate::server::forward::ForwardInput;
 use crate::server::https_proxy::HttpsRouteInput;
 use crate::server::web::AppState;
 use crate::server::web::auth::{
-    AuthSession, CsrfSession, authenticate_api, build_session_cookie, extract_client_ip,
-    hash_password, verify_password,
+    AuthSession, CsrfSession, SessionStore, authenticate_api, build_session_cookie,
+    extract_client_ip, hash_password, verify_password,
 };
 use crate::server::web::error::WebError;
 use crate::server::web::views::{
@@ -921,21 +922,71 @@ async fn run_dashboard_ticks<F, Fut>(
     }
 }
 
+fn encode_registry_event(msg: Result<ServerEvent, BroadcastStreamRecvError>) -> Event {
+    match msg {
+        Ok(ev) => {
+            let json = serde_json::to_string(&ev).unwrap_or_default();
+            Event::default().event("event").data(json)
+        }
+        // The channel cannot replay the lost messages. Ask the client to
+        // reload the complete current snapshot rather than applying a gap.
+        Err(BroadcastStreamRecvError::Lagged(_)) => Event::default().event("resync").data("{}"),
+    }
+}
+
+fn guard_sse_session<S>(
+    stream: S,
+    sessions: Arc<SessionStore>,
+    session_id: String,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> impl futures_util::Stream<Item = Result<Event, Infallible>>
+where
+    S: futures_util::Stream<Item = Result<Event, Infallible>> + Unpin,
+{
+    let mut checks = tokio::time::interval(Duration::from_secs(2));
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    futures_util::stream::unfold(
+        (stream, sessions, session_id, shutdown, checks, false),
+        |(mut stream, sessions, session_id, shutdown, mut checks, done)| async move {
+            if done {
+                return None;
+            }
+            loop {
+                // Check while idle, and again immediately before yielding any
+                // telemetry. Never refresh the session merely for a stream.
+                if !sessions.is_active(&session_id) {
+                    let expired = Event::default().event("session-expired").data("{}");
+                    return Some((
+                        Ok(expired),
+                        (stream, sessions, session_id, shutdown, checks, true),
+                    ));
+                }
+                let next = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return None,
+                    _ = checks.tick() => continue,
+                    next = stream.next() => next?,
+                };
+                if !sessions.is_active(&session_id) {
+                    continue;
+                }
+                return Some((
+                    next,
+                    (stream, sessions, session_id, shutdown, checks, false),
+                ));
+            }
+        },
+    )
+}
+
 pub async fn api_events(
     State(st): State<Arc<AppState>>,
     Extension(snapshots): Extension<DashboardSnapshots>,
-    AuthSession(_session): AuthSession,
+    AuthSession(session): AuthSession,
 ) -> Response {
     let rx = st.registry.events.subscribe();
-    let event_stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(ev) => {
-            let json = serde_json::to_string(&ev).unwrap_or_default();
-            Some(Ok::<Event, Infallible>(
-                Event::default().event("event").data(json),
-            ))
-        }
-        Err(_) => None,
-    });
+    let event_stream =
+        BroadcastStream::new(rx).map(|msg| Ok::<Event, Infallible>(encode_registry_event(msg)));
 
     let tick_stream = WatchStream::new(snapshots.subscribe()).filter_map(|json| {
         json.map(|json| {
@@ -944,7 +995,8 @@ pub async fn api_events(
     });
 
     let merged = tokio_stream::StreamExt::merge(event_stream, tick_stream);
-    let mut resp = Sse::new(merged)
+    let guarded = guard_sse_session(merged, st.sessions.clone(), session.id, st.shutdown.clone());
+    let mut resp = Sse::new(guarded)
         .keep_alive(KeepAlive::default())
         .into_response();
     resp.headers_mut().insert(
@@ -989,5 +1041,32 @@ mod pl6_dashboard_tick_tests {
         assert_eq!(count.load(Ordering::SeqCst), 1);
         shutdown.cancel();
         task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pl6b_stream_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lagged_registry_receiver_emits_resync_then_current_events() {
+        let (sender, receiver) = tokio::sync::broadcast::channel(2);
+        for id in ["first", "second", "third"] {
+            sender
+                .send(ServerEvent::RuleChanged { rule_id: id.into() })
+                .unwrap();
+        }
+        drop(sender);
+        let stream = BroadcastStream::new(receiver)
+            .map(|msg| Ok::<Event, Infallible>(encode_registry_event(msg)));
+        let response = Sse::new(stream).into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.starts_with("event: resync\ndata: {}\n\n"), "{body}");
+        assert!(body.contains("event: event"));
+        assert!(body.contains("third"));
+        assert!(!body.contains("first"));
     }
 }

@@ -100,6 +100,15 @@ impl SessionStore {
         Some(entry.clone())
     }
 
+    /// Check an existing stream's session without extending its idle lifetime.
+    pub fn is_active(&self, session_id: &str) -> bool {
+        let now = Instant::now();
+        self.sessions.get(session_id).is_some_and(|entry| {
+            now.duration_since(entry.last_seen) <= SESSION_IDLE_TTL
+                && now.duration_since(entry.created_at) <= SESSION_MAX_TTL
+        })
+    }
+
     pub fn remove(&self, session_id: &str) {
         self.sessions.remove(session_id);
     }
@@ -378,6 +387,35 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn sse_session_checks_do_not_touch_and_reject_expired_sessions() {
+        let store = SessionStore::default();
+        let session = store.create("admin");
+        {
+            let mut entry = store.sessions.get_mut(&session.id).unwrap();
+            entry.last_seen -= Duration::from_secs(60);
+        }
+        let last_seen = store.sessions.get(&session.id).unwrap().last_seen;
+        assert!(store.is_active(&session.id));
+        assert_eq!(
+            store.sessions.get(&session.id).unwrap().last_seen,
+            last_seen
+        );
+
+        store.sessions.get_mut(&session.id).unwrap().last_seen =
+            Instant::now() - SESSION_IDLE_TTL - Duration::from_secs(1);
+        assert!(!store.is_active(&session.id));
+
+        let session = store.create("admin");
+        store.sessions.get_mut(&session.id).unwrap().created_at =
+            Instant::now() - SESSION_MAX_TTL - Duration::from_secs(1);
+        assert!(!store.is_active(&session.id));
+
+        let session = store.create("admin");
+        store.invalidate_all();
+        assert!(!store.is_active(&session.id));
+    }
 
     #[test]
     fn cookie_extraction_and_csrf_verification() {
