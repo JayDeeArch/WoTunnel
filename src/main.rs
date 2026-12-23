@@ -66,6 +66,32 @@ enum Command {
         #[arg(long)]
         strict: bool,
     },
+    /// Back up a stopped server's SQLite database and managed TLS identity
+    #[cfg(feature = "server")]
+    Backup {
+        /// Existing server data directory
+        #[arg(long)]
+        from: PathBuf,
+        /// New backup directory (must not exist)
+        #[arg(long)]
+        to: PathBuf,
+        /// Allow missing managed control identity when using external TLS files
+        #[arg(long)]
+        external_tls: bool,
+    },
+    /// Restore a backup to a new offline server data directory
+    #[cfg(feature = "server")]
+    Restore {
+        /// Existing backup directory
+        #[arg(long)]
+        from: PathBuf,
+        /// New data directory (must not exist)
+        #[arg(long)]
+        to: PathBuf,
+        /// Allow missing managed control identity when using external TLS files
+        #[arg(long)]
+        external_tls: bool,
+    },
     /// Print build version, protocol version, and enabled features
     Version,
 }
@@ -191,6 +217,28 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Service { sub } => handle_service(sub),
+        #[cfg(feature = "server")]
+        Command::Backup {
+            from,
+            to,
+            external_tls,
+        } => {
+            portlink::server::backup::copy_state(&from, &to, external_tls)?;
+            println!("Backup validated successfully. Keep it private.");
+            Ok(())
+        }
+        #[cfg(feature = "server")]
+        Command::Restore {
+            from,
+            to,
+            external_tls,
+        } => {
+            portlink::server::backup::copy_state(&from, &to, external_tls)?;
+            println!(
+                "Restore validated successfully. Configure the new data directory before starting."
+            );
+            Ok(())
+        }
         Command::ConfigCheck {
             mode,
             config,
@@ -230,6 +278,7 @@ fn main() -> anyhow::Result<()> {
             }) => {
                 let path = sub_cfg.or(config);
                 let cfg = portlink::config::ServerConfig::load(path.as_deref())?;
+                portlink::server::backup::ensure_complete(&cfg.server.data_dir)?;
                 let rt = build_runtime(1)?;
                 rt.block_on(async move {
                     let db_path = cfg.server.data_dir.join("portlink.db");
@@ -244,6 +293,7 @@ fn main() -> anyhow::Result<()> {
             }
             None => {
                 let cfg = portlink::config::ServerConfig::load(config.as_deref())?;
+                portlink::server::backup::ensure_complete(&cfg.server.data_dir)?;
                 if print_fingerprint {
                     let mat = portlink::transport::tls_yamux::load_or_generate_server_tls(
                         &cfg.tls,

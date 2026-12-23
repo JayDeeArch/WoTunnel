@@ -103,6 +103,39 @@ follow the issuer's renewal process. If the private key is deliberately
 rotated, coordinate the new verified SPKI fingerprint with clients before
 restarting; never disable pinning merely to recover connectivity.
 
+## Offline backup and restore
+
+Stop PortLink before both operations so that its database and TLS identity
+cannot change independently. Use a private, trusted parent directory for
+the backup. The destination directory must not exist.
+
+```sh
+portlink backup --from /var/lib/portlink --to /secure/backups/portlink-2026-12-23
+portlink restore --from /secure/backups/portlink-2026-12-23 --to /var/lib/portlink-restored
+```
+
+The backup includes a consistent SQLite snapshot (including committed WAL
+data) and any managed control and HTTPS certificate/key pairs. Both commands
+check SQLite integrity, foreign keys, schema version and matching TLS
+keys/certificates. They create the new directory and files with restrictive
+permissions on Linux and never overwrite an existing destination. A
+failed or interrupted command leaves a private directory marked
+`.portlink-incomplete`. Startup and subsequent snapshots reject this
+marker. Discard such a destination manually and rerun into a new one
+instead of using it.
+
+Backups contain private keys, password hashes, token hashes and other
+sensitive data. They are **not encrypted**; store them securely. The backup
+does not include server TOML, environment variables, or TLS files configured
+outside the managed data directory. Back these up separately, including
+externally managed HTTPS certificates. If the control TLS identity is
+external, use `--external-tls` on both commands to permit its absence.
+
+Restore does not start PortLink. Keep the old data directory until you have
+verified the restored instance. Set `server.data_dir` in your server TOML to
+the new directory, ensure the service account can read it, and verify your
+original SPKI fingerprint before reconnecting clients.
+
 ## Connect a client
 
 In the web UI, sign in and create a client. Copy its generated snippet (or start from [examples/client.toml.example](examples/client.toml.example)) into `client.toml`:
