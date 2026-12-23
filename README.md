@@ -74,6 +74,35 @@ On first start, PortLink creates its SQLite database and self-signed control-cha
 
 The management UI listens on loopback by default. Reach it with an SSH tunnel (`ssh -L 7001:127.0.0.1:7001 user@server`) or place it behind an HTTPS reverse proxy and set `behind_tls_proxy = true`. Avoid exposing the plain HTTP UI directly to the internet. The control listener normally needs inbound TCP port `7000`; public ports for forwards must also be allowed by the host and network firewalls.
 
+## TLS identity and certificate renewal
+
+For self-signed TLS, PortLink stores the control identity as `cert.pem` and
+`key.pem` in the data directory. The HTTPS proxy uses `https_cert.pem` and
+`https_key.pem`. Generated files are synchronized and published individually
+without overwriting an existing file; private keys are created with mode
+`0600` on Linux. An interrupted creation may leave only one file. Startup
+then refuses to replace the identity. Restore the original matching pair
+from backup rather than deleting the remaining file.
+
+At startup, PortLink logs the leaf certificate's expiration time and warns
+if it is not currently valid or expires within 30 days. These diagnostics
+do not change certificate pinning or normal certificate verification.
+
+Renew certificates during a planned stop. Back up the current certificate
+and key securely, then obtain a replacement certificate using the **same
+existing private key** when retaining a pinned control identity is required.
+Use the appropriate subject alternative names for the deployment. Compare
+the SHA-256 SPKI fingerprints of both certificates before replacing the
+certificate: for example, use
+`openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256`
+and repeat with the staged replacement. They must match if the control
+fingerprint is to remain unchanged. Validate the matching private key and
+certificate, stage the certificate in the same directory, replace it
+atomically, and restart. For CA-managed (including HTTPS) certificates,
+follow the issuer's renewal process. If the private key is deliberately
+rotated, coordinate the new verified SPKI fingerprint with clients before
+restarting; never disable pinning merely to recover connectivity.
+
 ## Connect a client
 
 In the web UI, sign in and create a client. Copy its generated snippet (or start from [examples/client.toml.example](examples/client.toml.example)) into `client.toml`:
