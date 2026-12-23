@@ -1,0 +1,108 @@
+name: OS service smoke tests
+
+on:
+  pull_request:
+    paths:
+      - 'src/service/**'
+      - '.github/workflows/service-smoke.yml'
+      - 'src/main.rs'
+      - 'src/config.rs'
+      - 'Cargo.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only disposable GitHub-hosted VMs, with a uniquely named local service.
+jobs:
+  systemd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked --no-default-features --features client
+      - name: Install, upgrade, stop and uninstall
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="portlink-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          binary="$PWD/target/debug/portlink"
+          config="$RUNNER_TEMP/portlink-service.toml"
+          unit="${name}.service"
+          cleanup() {
+            sudo systemctl disable --now "$unit" || true
+            sudo rm -f "/etc/systemd/system/$unit"
+            sudo systemctl daemon-reload || true
+          }
+          trap cleanup EXIT
+          cat >"$config" <<'EOF'
+          [client]
+          server = "127.0.0.1:1"
+          token = "plk_ci_secret1234567890abcdef"
+          discovery_enabled = false
+          EOF
+          sudo "$binary" service install --mode client --config "$config" --name "$name"
+          sudo systemctl is-active "$unit"
+          sudo systemctl is-enabled "$unit"
+          first_pid="$(sudo systemctl show "$unit" -p MainPID --value)"
+          sudo "$binary" service install --mode client --config "$config" --name "$name"
+          sudo systemctl is-active "$unit"
+          second_pid="$(sudo systemctl show "$unit" -p MainPID --value)"
+          test "$first_pid" != "$second_pid"
+          test "$second_pid" != 0
+          sudo "$binary" service stop --name "$name"
+          ! sudo systemctl is-active --quiet "$unit"
+          sudo "$binary" service start --name "$name"
+          sudo systemctl is-active "$unit"
+          sudo "$binary" service uninstall --name "$name"
+          ! sudo systemctl is-active --quiet "$unit"
+          test ! -e "/etc/systemd/system/$unit"
+
+  windows-scm:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked --no-default-features --features client
+      - name: Install, stop, start and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "portlink-ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $binary = Join-Path $PWD 'target/debug/portlink.exe'
+          $config = Join-Path $env:RUNNER_TEMP 'portlink-service.toml'
+          @'
+          [client]
+          server = "127.0.0.1:1"
+          token = "plk_ci_secret1234567890abcdef"
+          discovery_enabled = false
+          '@ | Set-Content -Encoding utf8 -Path $config
+          function Invoke-PortLink {
+            & $binary @args
+            if ($LASTEXITCODE -ne 0) { throw "portlink $args failed ($LASTEXITCODE)" }
+          }
+          function Assert-State($expected) {
+            $s = Get-Service -Name $name
+            if ($s.Status.ToString() -ne $expected) {
+              throw "Expected $expected, found $($s.Status)"
+            }
+          }
+          try {
+            Invoke-PortLink service install --mode client --config $config --name $name
+            Assert-State 'Running'
+            Invoke-PortLink service stop --name $name
+            Assert-State 'Stopped'
+            Invoke-PortLink service start --name $name
+            Assert-State 'Running'
+            Invoke-PortLink service uninstall --name $name
+            for ($i = 0; $i -lt 20; $i++) {
+              if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { break }
+              Start-Sleep -Milliseconds 250
+            }
+            if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw 'Service was not removed' }
+          } finally {
+            if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
+              Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
+              sc.exe delete $name
+            }
+          }
