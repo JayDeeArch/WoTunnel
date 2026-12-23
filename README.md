@@ -156,6 +156,28 @@ A missing or invalid config exits nonzero. This checks configuration, not
 whether runtime resources are available (for example, TLS files or bind ports).
 Use `portlink client check` separately to test connectivity and authentication.
 
+## Preview static configuration reconciliation
+
+Before restarting with changes to static clients, forwards or HTTPS routes:
+
+```sh
+portlink server preview-config --config server.toml
+```
+
+This reads the existing SQLite database in a read-only transaction and prints
+JSON dispositions and differing field names (never actual token values or
+hashes). No migrations, rule writes, listener binds, or service starts occur.
+A missing database is treated as an empty initial installation; an existing
+database must have the current schema. Run against a stopped server for a
+stable view of its data directory.
+
+Startup inserts new static clients and updates existing clients by ID.
+Existing forwards and HTTPS routes with the same IDs remain database-managed:
+differing TOML fields are reported as `database_rule_preserved` rather than
+overwritten. Database-only records are retained, never silently deleted.
+The preview also warns of possible name, hostname, ID and listener conflicts;
+it cannot verify OS port availability or remote client connectivity.
+
 ## Run as a service (auto-start at boot)
 
 PortLink can install itself with the operating system service manager so it starts automatically at boot and restarts if it exits. The service name defaults to `portlink`; pass `--name` to run additional instances (for example `--name portlink-client`). Available controls are `install`, `uninstall`, `start`, `stop`, `restart`, and `status`.
