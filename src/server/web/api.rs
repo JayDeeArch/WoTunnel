@@ -1,4 +1,4 @@
-use axum::Json;
+use axum::{Extension, Json};
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -10,8 +10,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 
 use crate::config::PortPolicy;
 use crate::proto::{Proto, ProxyProtocol, proposition_key};
@@ -872,8 +873,57 @@ pub async fn api_update_settings(
 // Server-Sent Events (Real-Time Telemetry Stream)
 // ============================================================================
 
+pub type DashboardSnapshots = watch::Sender<Option<Arc<str>>>;
+
+/// One producer per web router, with no database work when no SSE client
+/// is connected. Receivers each get the latest snapshot without a queue.
+pub fn spawn_dashboard_snapshots(st: Arc<AppState>) -> DashboardSnapshots {
+    let (sender, receiver) = watch::channel(None);
+    drop(receiver);
+    let task_sender = sender.clone();
+    tokio::spawn(async move {
+        let shutdown = st.shutdown.clone();
+        run_dashboard_ticks(task_sender, shutdown, Duration::from_secs(2), || async {
+            let snap = compute_dashboard_snapshot(&st).await;
+            serde_json::to_string(&snap).unwrap_or_default()
+        })
+        .await;
+    });
+    sender
+}
+
+async fn run_dashboard_ticks<F, Fut>(
+    sender: DashboardSnapshots,
+    shutdown: tokio_util::sync::CancellationToken,
+    period: Duration,
+    mut compute: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = String>,
+{
+    let mut ticks = tokio::time::interval(period);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = ticks.tick() => {
+                if sender.receiver_count() == 0 {
+                    sender.send_replace(None);
+                    continue;
+                }
+                let json = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    json = compute() => json,
+                };
+                sender.send_replace(Some(Arc::from(json)));
+            }
+        }
+    }
+}
+
 pub async fn api_events(
     State(st): State<Arc<AppState>>,
+    Extension(snapshots): Extension<DashboardSnapshots>,
     AuthSession(_session): AuthSession,
 ) -> Response {
     let rx = st.registry.events.subscribe();
@@ -887,17 +937,9 @@ pub async fn api_events(
         Err(_) => None,
     });
 
-    let tick_st = st.clone();
-    let tick_stream =
-        tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_secs(2)))
-            .then(move |_| {
-                let st = tick_st.clone();
-                async move {
-                    let snap = compute_dashboard_snapshot(&st).await;
-                    let json = serde_json::to_string(&snap).unwrap_or_default();
-                    Ok::<Event, Infallible>(Event::default().event("stats").data(json))
-                }
-            });
+    let tick_stream = WatchStream::new(snapshots.subscribe()).filter_map(|json| {
+        json.map(|json| Ok::<Event, Infallible>(Event::default().event("stats").data(json.as_ref())))
+    });
 
     let merged = tokio_stream::StreamExt::merge(event_stream, tick_stream);
     let mut resp = Sse::new(merged)
@@ -908,4 +950,42 @@ pub async fn api_events(
         HeaderValue::from_static("no"),
     );
     resp
+}
+
+#[cfg(test)]
+mod pl6_dashboard_tick_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn two_receivers_share_one_dashboard_compute() {
+        let (sender, mut first) = watch::channel(None);
+        let mut second = sender.subscribe();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_task = count.clone();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(run_dashboard_ticks(
+            sender,
+            shutdown.clone(),
+            Duration::from_secs(60),
+            move || {
+                count_task.fetch_add(1, Ordering::SeqCst);
+                std::future::ready("snapshot".to_owned())
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            first.changed().await.unwrap();
+            second.changed().await.unwrap();
+        })
+        .await
+        .unwrap();
+        let first = first.borrow().clone().unwrap();
+        let second = second.borrow().clone().unwrap();
+        assert_eq!(first.as_ref(), "snapshot");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        shutdown.cancel();
+        task.await.unwrap();
+    }
 }
